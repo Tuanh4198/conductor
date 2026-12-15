@@ -1,0 +1,6 @@
+{
+  "name": "dieu-phoi",
+  "version": "0.1.0",
+  "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap.",
+  "types": "./types/index.d.ts"
+}

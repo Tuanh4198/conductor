@@ -1,0 +1,6 @@
+# Engine tự sinh khi nạp plugin
+.claude-plugin/types/
+tsconfig.json
+node_modules/
+*.log
+.DS_Store
