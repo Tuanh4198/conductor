@@ -1,5 +1,5 @@
 {
-  "name": "dieu-phoi",
+  "name": "conductor",
   "owner": { "name": "Tuanh4198" },
-  "plugins": [{ "name": "dieu-phoi", "source": "./" }]
+  "plugins": [{ "name": "conductor", "source": "./" }]
 }

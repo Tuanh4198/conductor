@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-const TOOL = 'mcp__dieu-phoi__giao_viec'
+const TOOL = 'mcp__conductor__giao_viec'
 
 const ACCOUNTS = (a3: { h5: number; d7: number }, a2 = { h5: 34, d7: 11 }) =>
   JSON.stringify({
@@ -44,14 +44,14 @@ test('phiên chính bị ẩn Edit/Write, subagent vẫn có', async ($, on) => 
   expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider })).isOffered).toBe(false)
   expect((await $.tool.offer({ tool: 'Write', for: 'list', provider })).isOffered).toBe(false)
   expect((await $.tool.offer({ tool: 'Read', for: 'list', provider })).isOffered).toBe(true)
-  expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider, agentId: 'a1', subagentType: 'dieu-phoi:coder' })).isOffered).toBe(true)
+  expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider, agentId: 'a1', subagentType: 'conductor:coder' })).isOffered).toBe(true)
 })
 
 test('quy tắc: phiên chính nhận điều phối, subagent nhận tự đánh giá, không có Agent thì không chèn', async ($, on) => {
   on('prompt.compose', () => ({ sections: [] }))
   const ids = async (tools: string[]) => (await $.prompt.compose({ tools, model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', outputStyle: null, surfaces: [], traits: [] })).sections.map(s => s.id)
-  expect(await ids(['Agent', 'Read', 'Bash'])).toEqual(['dieu-phoi:quy-tac'])
-  expect(await ids(['Agent', 'Read', 'Edit'])).toEqual(['dieu-phoi:tu-danh-gia'])
+  expect(await ids(['Agent', 'Read', 'Bash'])).toEqual(['conductor:quy-tac'])
+  expect(await ids(['Agent', 'Read', 'Edit'])).toEqual(['conductor:tu-danh-gia'])
   expect(await ids(['Read', 'Edit'])).toEqual([])
 })
 
@@ -66,16 +66,16 @@ test('có sửa file thì chặn kết thúc; reviewer chạy xong thì cho kế
   // Đã chặn một lần thì không chặn lặp.
   expect((await $.classic.Stop({ stop_hook_active: true })).block).toBeUndefined()
 
-  await $.tool.call({ tool: 'Agent', subagent_type: 'dieu-phoi:reviewer', prompt: 'review', description: 'r' } as never)
+  await $.tool.call({ tool: 'Agent', subagent_type: 'conductor:reviewer', prompt: 'review', description: 'r' } as never)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
 })
 
-test('/dieu-phoi off tắt chặn Edit và chặn kết thúc', async ($, on) => {
+test('/conductor off tắt chặn Edit và chặn kết thúc', async ($, on) => {
   on('tool.offer', () => ({ isOffered: true }))
   on('command.run', () => ({ text: '' }))
-  await $.command.run({ command: 'dieu-phoi', args: 'off' })
+  await $.command.run({ command: 'conductor', args: 'off' })
   expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider: { kind: 'engine' } as never })).isOffered).toBe(true)
-  await $.command.run({ command: 'dieu-phoi', args: 'on' })
+  await $.command.run({ command: 'conductor', args: 'on' })
   expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider: { kind: 'engine' } as never })).isOffered).toBe(false)
 })
 

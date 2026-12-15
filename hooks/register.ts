@@ -3,13 +3,13 @@ import type { Hook, Register } from 'claude-code'
 
 type Api = Parameters<Hook<'session.start'>>[0]
 
-const P = 'dieu-phoi'
+const P = 'conductor'
 const TOOL = 'giao_viec'
 const TOOL_FULL = `mcp__${P}__${TOOL}`
 
-const enabled = atom({ plugin: 'dieu-phoi', key: 'enabled' } as const, true)
-const dirty = atom({ plugin: 'dieu-phoi', key: 'dirty' } as const, false)
-const running = atom({ plugin: 'dieu-phoi', key: 'running' } as const, 0)
+const enabled = atom({ plugin: 'conductor', key: 'enabled' } as const, true)
+const dirty = atom({ plugin: 'conductor', key: 'dirty' } as const, false)
+const running = atom({ plugin: 'conductor', key: 'running' } as const, 0)
 
 /** Tool phiên chính không được dùng: buộc giao cho worker. */
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
@@ -26,19 +26,19 @@ const ACTIVE_PENALTY = 15
 const IDLE_MS = 5 * 60_000
 const HARD_MS = 90 * 60_000
 
-const MAIN_RULES = `# Điều phối – thực thi (plugin dieu-phoi)
+const MAIN_RULES = `# Điều phối – thực thi (plugin conductor)
 Bạn là phiên ĐIỀU PHỐI. Không tự sửa file (Edit/Write đã bị ẩn); việc của bạn: hiểu yêu cầu, chia việc, giao, kiểm tra, báo kết quả.
-- Tra cứu repo / tài liệu: subagent \`dieu-phoi:search\` (haiku), có thể gọi song song.
-- Sửa code: subagent \`dieu-phoi:coder\` (sonnet); việc lặp hàng loạt: \`dieu-phoi:batch\` (haiku).
-- Quyết định khó / kiến trúc: hỏi \`dieu-phoi:advisor\` (opus) trước khi chốt.
+- Tra cứu repo / tài liệu: subagent \`conductor:search\` (haiku), có thể gọi song song.
+- Sửa code: subagent \`conductor:coder\` (sonnet); việc lặp hàng loạt: \`conductor:batch\` (haiku).
+- Quyết định khó / kiến trúc: hỏi \`conductor:advisor\` (opus) trước khi chốt.
 - Muốn dùng hạn mức tài khoản Claude khác (việc lớn, chạy dài, giảm tải tài khoản đang dùng): tool \`${TOOL}\` với mức nhe|thuong|kho; plugin tự chọn model và tài khoản còn quota qua cswap. Worker bị ngắt vì treo thì kết quả có session_id + file đã đổi: gọi lại \`${TOOL}\` với \`tiep_phien\` và cùng \`tai_khoan\` để làm tiếp.
-- Đã có code bị sửa thì PHẢI giao \`dieu-phoi:reviewer\` kiểm trước khi kết thúc; phiên không kết thúc được khi chưa review.
+- Đã có code bị sửa thì PHẢI giao \`conductor:reviewer\` kiểm trước khi kết thúc; phiên không kết thúc được khi chưa review.
 - Brief cho worker đầy đủ: mục tiêu, file liên quan, ràng buộc, cách kiểm tra. Worker không thấy hội thoại này.`
 
-const SUB_RULES = `# Tự đánh giá cỡ việc (plugin dieu-phoi)
+const SUB_RULES = `# Tự đánh giá cỡ việc (plugin conductor)
 Bạn là worker được giao việc. Trước khi làm, tự đánh giá:
 - Việc vừa sức (một mục tiêu rõ, ít file, làm liền một mạch được): TỰ LÀM, không chia.
-- Việc còn lớn (nhiều phần độc lập, nhiều module, hoặc cần tra cứu rộng trước): chia nhỏ, giao subagent \`dieu-phoi:search\` / \`dieu-phoi:coder\` / \`dieu-phoi:batch\` (gọi song song phần độc lập), rồi tự ghép và kiểm kết quả.
+- Việc còn lớn (nhiều phần độc lập, nhiều module, hoặc cần tra cứu rộng trước): chia nhỏ, giao subagent \`conductor:search\` / \`conductor:coder\` / \`conductor:batch\` (gọi song song phần độc lập), rồi tự ghép và kiểm kết quả.
 - Không chia chỉ để chuyển lời; mỗi phần giao đi phải có brief đầy đủ. Trả về cho cấp trên kết quả đã ghép, không dán nguyên báo cáo con.`
 
 type Usage = { pct?: number; resetsAt?: string } | null | undefined
@@ -181,7 +181,7 @@ async function changedFiles($: Api): Promise<string> {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: P, description: 'Điều phối: /dieu-phoi on | off | status' })
+    await $.command.register({ name: P, description: 'Điều phối: /conductor on | off | status' })
     await $.tool.register({
       name: TOOL,
       description:
@@ -243,7 +243,7 @@ export const register: Register = on => {
   on('classic.Stop', async ($, e, next) => {
     if (e.stop_hook_active || !(await read($, enabled)) || !(await read($, dirty))) return next(e)
     return {
-      block: `[${P}] Có code đã sửa nhưng chưa review. Giao subagent dieu-phoi:reviewer kiểm diff trước khi kết thúc (hoặc người dùng gõ /dieu-phoi off).`,
+      block: `[${P}] Có code đã sửa nhưng chưa review. Giao subagent conductor:reviewer kiểm diff trước khi kết thúc (hoặc người dùng gõ /conductor off).`,
     }
   })
 

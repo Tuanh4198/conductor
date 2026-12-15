@@ -1,6 +1,6 @@
 declare module 'claude-code' {
   interface PluginState {
-    'dieu-phoi': {
+    'conductor': {
       /** Cơ chế điều phối đang bật. */
       enabled: boolean
       /** Có code đã sửa mà reviewer chưa kiểm. */
@@ -11,4 +11,4 @@ declare module 'claude-code' {
   }
 }
 
-export type DieuPhoiFlag = boolean
+export type ConductorFlag = boolean
