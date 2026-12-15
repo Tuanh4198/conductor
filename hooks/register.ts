@@ -14,6 +14,10 @@ const running = atom({ plugin: 'conductor', key: 'running' } as const, 0)
 /** Tool phiên chính không được dùng: buộc giao cho worker. */
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
 
+/** Lệnh Bash ghi / sửa / xoá file (chặn ở phiên chính). Lệnh đọc như `git diff`, `ls`, `cat` vẫn chạy. */
+const BASH_WRITE =
+  /(^|[^<>&|0-9])>>?(?!\s*(?:&|\/dev\/null|NUL\b))|\btee\b|\bsed\s+(-[a-zA-Z]*\s+)*-i|\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item)\b|(^|[;&|]\s*)(rm|mv|cp|mkdir|touch|truncate|dd)\s|\bgit\s+(commit|apply|checkout\s+--|restore|reset|stash|rm|mv)\b|\bpatch\b/
+
 /** Mức việc → model. */
 const MODEL: Record<string, string> = { nhe: 'haiku', thuong: 'sonnet', kho: 'opus' }
 
@@ -28,12 +32,26 @@ const HARD_MS = 90 * 60_000
 
 const MAIN_RULES = `# Điều phối – thực thi (plugin conductor)
 Bạn là phiên ĐIỀU PHỐI. Không tự sửa file (Edit/Write đã bị ẩn); việc của bạn: hiểu yêu cầu, chia việc, giao, kiểm tra, báo kết quả.
-- Tra cứu repo / tài liệu: subagent \`conductor:search\` (haiku), có thể gọi song song.
-- Sửa code: subagent \`conductor:coder\` (sonnet); việc lặp hàng loạt: \`conductor:batch\` (haiku).
-- Quyết định khó / kiến trúc: hỏi \`conductor:advisor\` (opus) trước khi chốt.
-- Muốn dùng hạn mức tài khoản Claude khác (việc lớn, chạy dài, giảm tải tài khoản đang dùng): tool \`${TOOL}\` với mức nhe|thuong|kho; plugin tự chọn model và tài khoản còn quota qua cswap. Worker bị ngắt vì treo thì kết quả có session_id + file đã đổi: gọi lại \`${TOOL}\` với \`tiep_phien\` và cùng \`tai_khoan\` để làm tiếp.
+- MẶC ĐỊNH mọi việc làm thật (sửa code, việc hàng loạt, phân tích dài) giao bằng tool \`${TOOL}\`: chạy Claude CLI qua cswap, plugin tự chọn model theo mức (nhe=haiku, thuong=sonnet, kho=opus) và tài khoản còn quota. Không tự gõ lệnh \`cswap\` / \`claude -p\` bằng Bash. Không cần người dùng nhắc.
+- Việc độc lập thì gọi \`${TOOL}\` song song. Worker bị ngắt vì treo thì kết quả có session_id + file đã đổi: gọi lại \`${TOOL}\` với \`tiep_phien\` và cùng \`tai_khoan\` để làm tiếp.
+- Chỉ khi \`${TOOL}\` báo không giao được (hết quota, cswap lỗi) mới dùng subagent \`conductor:coder\` (sonnet) / \`conductor:batch\` (haiku) trong phiên.
+- Tra cứu nhanh chỉ đọc: subagent \`conductor:search\` (haiku), gọi song song được. Quyết định khó / kiến trúc: hỏi \`conductor:advisor\` (opus) trước khi chốt.
 - Đã có code bị sửa thì PHẢI giao \`conductor:reviewer\` kiểm trước khi kết thúc; phiên không kết thúc được khi chưa review.
 - Brief cho worker đầy đủ: mục tiêu, file liên quan, ràng buộc, cách kiểm tra. Worker không thấy hội thoại này.`
+
+const TOOL_DESCRIPTION = `Giao việc cho Claude CLI chạy qua cswap (plugin conductor tự chọn model theo mức và tài khoản còn quota; chỉ ngắt khi worker treo). Trả về kết quả cuối, session_id, file đã đổi.
+QUY TẮC (không cần người dùng nhắc):
+- Phiên chính (không có Edit/Write) là ĐIỀU PHỐI: mọi việc làm thật (sửa code, việc hàng loạt, phân tích dài) giao bằng tool này, mức nhe=haiku / thuong=sonnet / kho=opus; việc độc lập gọi song song.
+- Không tự gõ lệnh cswap / claude -p bằng Bash; luôn qua tool này.
+- Brief đầy đủ (mục tiêu, file, ràng buộc, cách kiểm tra): worker không thấy hội thoại.
+- Worker bị ngắt vì treo: gọi lại với tiep_phien = session_id và cùng tai_khoan.
+- Tool báo không giao được mới dùng subagent conductor:coder / conductor:batch.
+- Có code bị sửa thì phải giao subagent conductor:reviewer kiểm trước khi kết thúc.`
+
+const REVIEW_NUDGE = `[conductor] Có code đã sửa nhưng chưa review. Giao subagent conductor:reviewer kiểm diff, xử lý kết quả rồi mới báo xong. (Người dùng có thể tắt bằng /conductor off.)`
+/** Số lần đã nhắc review cho lần sửa hiện tại (tránh lặp vô hạn). */
+let nudges = 0
+const MAX_NUDGES = 2
 
 const SUB_RULES = `# Tự đánh giá cỡ việc (plugin conductor)
 Bạn là worker được giao việc. Trước khi làm, tự đánh giá:
@@ -107,7 +125,7 @@ type WorkerOutcome = {
  */
 async function runWorker($: Api, argv: string[], input: string, label: string): Promise<WorkerOutcome> {
   const out: WorkerOutcome = { how: 'xong', code: null, steps: 0, stderr: '' }
-  const stream = $.process.spawn({ argv, input, env: { CLAUDE_CODE_FORCE_SESSION_PERSISTENCE: '1' } })
+  const stream = $.process.spawn({ argv, input, env: { CLAUDE_CODE_FORCE_SESSION_PERSISTENCE: '1', CONDUCTOR_WORKER: '1' } })
   const startedAt = await $.clock.now()
   let stop: ((how: 'treo' | 'tran') => void) | undefined
   const stopped = new Promise<'treo' | 'tran'>(res => (stop = res))
@@ -179,13 +197,22 @@ async function changedFiles($: Api): Promise<string> {
   }
 }
 
+/**
+ * Phiên worker do giao_viec mở (cswap run … claude -p) cũng nạp plugin này:
+ * ở đó không ẩn Edit, không chặn kết thúc, không có giao_viec (tránh lồng vô hạn);
+ * chỉ nhận quy tắc tự đánh giá.
+ */
+async function isWorker($: Api): Promise<boolean> {
+  return (await $.env.get('CONDUCTOR_WORKER')) === '1'
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    if (await isWorker($)) return next(e)
     await $.command.register({ name: P, description: 'Điều phối: /conductor on | off | status' })
     await $.tool.register({
       name: TOOL,
-      description:
-        'Giao một việc cho Claude CLI chạy bằng tài khoản khác (qua cswap), plugin tự chọn model theo mức và tài khoản còn quota. Chỉ ngắt khi worker treo. Trả về kết quả cuối, session_id, file đã đổi. Worker không thấy hội thoại: brief phải đầy đủ.',
+      description: TOOL_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
@@ -217,9 +244,16 @@ export const register: Register = on => {
 
   // Ẩn Edit/Write khỏi phiên chính; subagent vẫn có.
   on('tool.offer', async ($, e, next) => {
+    if (await isWorker($)) return next(e)
     if (e.agentId || !EDIT_TOOLS.has(e.tool)) return next(e)
     if (!(await read($, enabled))) return next(e)
     return { isOffered: false }
+  })
+
+  // Phiên chính không được lách bằng Bash để ghi / sửa file: giao bằng giao_viec.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    if (e.agentId || !BASH_WRITE.test(e.command) || (await isWorker($)) || !(await read($, enabled))) return next(e)
+    return { deny: `[${P}] Phiên điều phối không tự ghi/sửa file (kể cả qua Bash). Giao việc bằng tool ${TOOL} (cho_sua=true). Người dùng có thể tắt bằng /conductor off.` }
   })
 
   // Theo dõi: có sửa file → chưa review; reviewer chạy xong → đã review.
@@ -227,11 +261,13 @@ export const register: Register = on => {
     const res = await next(e)
     if (res.deny !== undefined || res.isError) return res
     if (EDIT_TOOLS.has(e.tool)) {
+      nudges = 0
       await update($, dirty, () => true)
       await refreshStatus($)
     } else if (e.tool === 'Agent') {
       const type = String((e as { subagent_type?: unknown }).subagent_type ?? '')
       if (/reviewer$/.test(type)) {
+        nudges = 0
         await update($, dirty, () => false)
         await refreshStatus($)
       }
@@ -239,8 +275,23 @@ export const register: Register = on => {
     return res
   })
 
-  // Không cho kết thúc khi còn code chưa review.
+  // Hết lượt của phiên chính mà còn code chưa review: tự xếp một lượt nhắc (tối đa MAX_NUDGES lần mỗi lần sửa).
+  on('turn.complete', async ($, e, next) => {
+    const res = await next(e)
+    if (e.agentId || e.reason !== 'answer' || (await isWorker($))) return res
+    if (!(await read($, enabled)) || !(await read($, dirty))) {
+      nudges = 0
+      return res
+    }
+    if (nudges >= MAX_NUDGES) return res
+    nudges++
+    void $.prompt.submit({ text: REVIEW_NUDGE }).catch(() => undefined)
+    return res
+  })
+
+  // Không cho kết thúc khi còn code chưa review (nơi chính sách tổ chức không bỏ qua classic.*).
   on('classic.Stop', async ($, e, next) => {
+    if (await isWorker($)) return next(e)
     if (e.stop_hook_active || !(await read($, enabled)) || !(await read($, dirty))) return next(e)
     return {
       block: `[${P}] Có code đã sửa nhưng chưa review. Giao subagent conductor:reviewer kiểm diff trước khi kết thúc (hoặc người dùng gõ /conductor off).`,
@@ -251,7 +302,7 @@ export const register: Register = on => {
   on('tool.run', { tool: TOOL_FULL }, async ($, e) => {
     const input = e as unknown as { viec: string; muc: string; cho_sua: boolean; tai_khoan?: number; tiep_phien?: string }
     const model = MODEL[input.muc] ?? 'sonnet'
-    const text = (t: string) => ({ result: { ok: false }, content: [{ type: 'text' as const, text: t }] })
+    const text = (t: string) => ({ result: t })
 
     let accounts: Account[]
     try {
@@ -294,7 +345,7 @@ export const register: Register = on => {
         if (w.stderr.trim()) lines.push('', `stderr: ${w.stderr.trim().slice(-1500)}`)
       }
       lines.push('', w.result ?? '(worker không trả kết quả cuối)')
-      return { result: { ok: w.how === 'xong' }, content: [{ type: 'text' as const, text: lines.join('\n') }] }
+      return { result: lines.join('\n') }
     } finally {
       await update($, running, n => Math.max(0, n - 1))
       await refreshStatus($)
