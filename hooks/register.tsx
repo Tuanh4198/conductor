@@ -1,7 +1,10 @@
 import { atom, read, update } from 'claude-code'
-import type { Hook, Register } from 'claude-code'
+import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-type Api = Parameters<Hook<'session.start'>>[0]
+import type { ConductorNode } from '../types'
+import { PANE, addNode, addStep, endNode, endStep, ensureMain, nodeByToolUse, renderPane, stepLabel } from './tree.tsx'
+
+type Api = EngineInterface
 
 const P = 'conductor'
 const TOOL = 'giao_viec'
@@ -10,6 +13,10 @@ const TOOL_FULL = `mcp__${P}__${TOOL}`
 const enabled = atom({ plugin: 'conductor', key: 'enabled' } as const, true)
 const dirty = atom({ plugin: 'conductor', key: 'dirty' } as const, false)
 const running = atom({ plugin: 'conductor', key: 'running' } as const, 0)
+// Cùng địa chỉ với atom trong tree.tsx (trình kiểm tra cần atom khai báo trong chính file dùng nó).
+const tree = atom({ plugin: 'conductor', key: 'tree' } as const, {} as Record<string, ConductorNode>, { shape: 'tree-1' })
+const quota = atom({ plugin: 'conductor', key: 'quota' } as const, '')
+const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
 
 /** Tool phiên chính không được dùng: buộc giao cho worker. */
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
@@ -18,17 +25,36 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
 const BASH_WRITE =
   /(^|[^<>&|0-9])>>?(?!\s*(?:&|\/dev\/null|NUL\b))|\btee\b|\bsed\s+(-[a-zA-Z]*\s+)*-i|\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item)\b|(^|[;&|]\s*)(rm|mv|cp|mkdir|touch|truncate|dd)\s|\bgit\s+(commit|apply|checkout\s+--|restore|reset|stash|rm|mv)\b|\bpatch\b/
 
-/** Mức việc → model. */
-const MODEL: Record<string, string> = { nhe: 'haiku', thuong: 'sonnet', kho: 'opus' }
+/**
+ * Cấu hình (userConfig trong plugin.json; sửa trong /config hoặc settings `pluginConfigs.conductor`).
+ * Tài khoản và subagent tự phát hiện: tài khoản từ `cswap list --json` (loại bỏ bằng `cswap disable`),
+ * subagent qua sự kiện spawn; cấu hình chỉ chỉnh ngưỡng, model, thời gian treo, tự mở pane.
+ */
+type Cfg = { model: Record<string, string>; max5h: number; max7d: number; activePenalty: number; idleMs: number; hardMs: number; openPanel: boolean }
+const DEFAULT_CFG: Cfg = {
+  model: { nhe: 'haiku', thuong: 'sonnet', kho: 'opus' },
+  max5h: 85,
+  max7d: 90,
+  activePenalty: 15,
+  idleMs: 5 * 60_000,
+  hardMs: 90 * 60_000,
+  openPanel: true,
+}
+let CFG: Cfg = DEFAULT_CFG
 
-/** Ngưỡng quota (%) không giao thêm; tài khoản đang đăng nhập bị cộng phạt để dành cho phiên điều phối. */
-const MAX_5H = 85
-const MAX_7D = 90
-const ACTIVE_PENALTY = 15
-
-/** Worker im lặng quá lâu = treo → ngắt. Trần an toàn cho cả lượt chạy. */
-const IDLE_MS = 5 * 60_000
-const HARD_MS = 90 * 60_000
+function readCfg(o: PluginOptions): Cfg {
+  const num = (k: string, d: number) => (typeof o[k] === 'number' && Number.isFinite(o[k]) ? (o[k] as number) : d)
+  const str = (k: string, d: string) => (typeof o[k] === 'string' && (o[k] as string).trim() ? (o[k] as string).trim() : d)
+  return {
+    model: { nhe: str('modelNhe', 'haiku'), thuong: str('modelThuong', 'sonnet'), kho: str('modelKho', 'opus') },
+    max5h: num('max5h', DEFAULT_CFG.max5h),
+    max7d: num('max7d', DEFAULT_CFG.max7d),
+    activePenalty: num('activePenalty', DEFAULT_CFG.activePenalty),
+    idleMs: num('idleMinutes', 5) * 60_000,
+    hardMs: num('hardMinutes', 90) * 60_000,
+    openPanel: typeof o.openPanel === 'boolean' ? o.openPanel : DEFAULT_CFG.openPanel,
+  }
+}
 
 const MAIN_RULES = `# Điều phối – thực thi (plugin conductor)
 Bạn là phiên ĐIỀU PHỐI. Không tự sửa file (Edit/Write đã bị ẩn); việc của bạn: hiểu yêu cầu, chia việc, giao, kiểm tra, báo kết quả.
@@ -80,9 +106,9 @@ function pickAccount(accounts: Account[], forced?: number): { account?: Account;
     .map(a => {
       const h5 = a.usage?.fiveHour?.pct ?? 100
       const d7 = a.usage?.sevenDay?.pct ?? 100
-      return { a, h5, d7, score: Math.max(h5, d7) + (a.active ? ACTIVE_PENALTY : 0) }
+      return { a, h5, d7, score: Math.max(h5, d7) + (a.active ? CFG.activePenalty : 0) }
     })
-    .filter(x => x.h5 < MAX_5H && x.d7 < MAX_7D)
+    .filter(x => x.h5 < CFG.max5h && x.d7 < CFG.max7d)
     .sort((x, y) => x.score - y.score)
   const best = scored[0]
   if (best) return { account: best.a, why: `tài khoản ${best.a.number}: 5 giờ ${best.h5}%, 7 ngày ${best.d7}%` }
@@ -91,7 +117,7 @@ function pickAccount(accounts: Account[], forced?: number): { account?: Account;
     .filter((x): x is string => !!x)
     .sort()
   return {
-    why: `mọi tài khoản đã quá ngưỡng (5 giờ ${MAX_5H}%, 7 ngày ${MAX_7D}%)${resets[0] ? `; đặt lại sớm nhất: ${resets[0]}` : ''}`,
+    why: `mọi tài khoản đã quá ngưỡng (5 giờ ${CFG.max5h}%, 7 ngày ${CFG.max7d}%)${resets[0] ? `; đặt lại sớm nhất: ${resets[0]}` : ''}`,
   }
 }
 
@@ -99,7 +125,12 @@ async function readAccounts($: Api): Promise<Account[]> {
   const list = await $.process.run(['cswap', 'list', '--json'], { timeoutMs: 60_000 })
   // cswap có thể in thêm dòng thông báo: chỉ đọc khối JSON.
   const start = list.stdout.indexOf('{')
-  return (JSON.parse(list.stdout.slice(start)) as { accounts?: Account[] }).accounts ?? []
+  const accounts = (JSON.parse(list.stdout.slice(start)) as { accounts?: Account[] }).accounts ?? []
+  const line = accounts
+    .map(a => (a.usageStatus === 'ok' && a.usage ? `TK${a.number}${a.active ? '*' : ''} 5h ${a.usage.fiveHour?.pct ?? '?'}% · 7d ${a.usage.sevenDay?.pct ?? '?'}%` : `TK${a.number} ${a.usageStatus ?? '?'}`))
+    .join('   ')
+  await update($, quota, () => line)
+  return accounts
 }
 
 async function refreshStatus($: Api, extra = '') {
@@ -123,14 +154,16 @@ type WorkerOutcome = {
  * Chạy worker qua cswap, đọc stream-json. Chỉ ngắt khi im lặng quá IDLE_MS (treo)
  * hoặc vượt trần HARD_MS; dùng hẹn giờ (không tính vào ngân sách thời gian của hook).
  */
-async function runWorker($: Api, argv: string[], input: string, label: string): Promise<WorkerOutcome> {
+type StepHooks = { start: (id: string, tool: string, label: string) => Promise<void>; end: (id: string, isError: boolean) => Promise<void> }
+
+async function runWorker($: Api, argv: string[], input: string, label: string, steps: StepHooks): Promise<WorkerOutcome> {
   const out: WorkerOutcome = { how: 'xong', code: null, steps: 0, stderr: '' }
   const stream = $.process.spawn({ argv, input, env: { CLAUDE_CODE_FORCE_SESSION_PERSISTENCE: '1', CONDUCTOR_WORKER: '1' } })
   const startedAt = await $.clock.now()
   let stop: ((how: 'treo' | 'tran') => void) | undefined
   const stopped = new Promise<'treo' | 'tran'>(res => (stop = res))
-  let idle = $.clock.after(IDLE_MS, () => stop?.('treo'))
-  const hard = $.clock.after(HARD_MS, () => stop?.('tran'))
+  let idle = $.clock.after(CFG.idleMs, () => stop?.('treo'))
+  const hard = $.clock.after(CFG.hardMs, () => stop?.('tran'))
   let buf = ''
 
   try {
@@ -146,7 +179,7 @@ async function runWorker($: Api, argv: string[], input: string, label: string): 
         break
       }
       idle.cancel()
-      idle = $.clock.after(IDLE_MS, () => stop?.('treo'))
+      idle = $.clock.after(CFG.idleMs, () => stop?.('treo'))
       if (r.value.stream === 'stderr') {
         out.stderr = (out.stderr + r.value.text).slice(-3000)
         continue
@@ -156,15 +189,28 @@ async function runWorker($: Api, argv: string[], input: string, label: string): 
       buf = lines.pop() ?? ''
       for (const line of lines) {
         if (!line.trimStart().startsWith('{')) continue // dòng thông báo của cswap
-        let j: { type?: string; session_id?: string; result?: string; total_cost_usd?: number; message?: { content?: { type?: string }[] } }
+        let j: {
+          type?: string
+          session_id?: string
+          result?: string
+          total_cost_usd?: number
+          message?: { content?: { type?: string; id?: string; name?: string; input?: Record<string, unknown>; tool_use_id?: string; is_error?: boolean }[] }
+        }
         try {
           j = JSON.parse(line)
         } catch {
           continue
         }
         if (j.session_id) out.sessionId = j.session_id
+        if (j.type === 'user') {
+          for (const c of j.message?.content ?? []) if (c.type === 'tool_result' && c.tool_use_id) await steps.end(c.tool_use_id, !!c.is_error)
+        }
         if (j.type === 'assistant') {
-          out.steps += (j.message?.content ?? []).filter(c => c.type === 'tool_use').length
+          for (const c of j.message?.content ?? []) {
+            if (c.type !== 'tool_use') continue
+            out.steps++
+            await steps.start(c.id ?? `s${out.steps}`, c.name ?? '?', stepLabel(c.input ?? {}))
+          }
           const mins = Math.round(((await $.clock.now()) - startedAt) / 60_000)
           await refreshStatus($, ` · ${label}: ${out.steps} bước, ${mins} phút`)
         }
@@ -202,14 +248,25 @@ async function changedFiles($: Api): Promise<string> {
  * ở đó không ẩn Edit, không chặn kết thúc, không có giao_viec (tránh lồng vô hạn);
  * chỉ nhận quy tắc tự đánh giá.
  */
+/** Ghi cây chỉ để hiển thị: lỗi ở đây không được làm hỏng chốt chặn hay việc đang chạy. */
+function quiet(p: Promise<unknown>): Promise<void> {
+  return p.then(
+    () => undefined,
+    () => undefined,
+  )
+}
+let stepSeq = 0
+
 async function isWorker($: Api): Promise<boolean> {
   return (await $.env.get('CONDUCTOR_WORKER')) === '1'
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  CFG = readCfg(options)
+
   on('session.start', async ($, e, next) => {
     if (await isWorker($)) return next(e)
-    await $.command.register({ name: P, description: 'Điều phối: /conductor on | off | status' })
+    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | clear' })
     await $.tool.register({
       name: TOOL,
       description: TOOL_DESCRIPTION,
@@ -226,9 +283,85 @@ export const register: Register = on => {
       },
       isDeferred: false,
     })
+    await quiet(ensureMain($))
     await refreshStatus($)
+    void readAccounts($).catch(() => undefined)
+    if (CFG.openPanel) void $.ui.open({ id: PANE, title: 'Conductor' }).catch(() => undefined)
+    // Vẽ lại mỗi 5 giây khi có việc đang chạy (thời gian chạy tăng dần).
+    $.clock.every(5_000, () => {
+      void (async () => {
+        const t = await read($, tree)
+        if (Object.values(t).some(n => n.id !== 'main' && n.state === 'run')) await update($, tick, n => n + 1)
+      })().catch(() => undefined)
+    })
     return next(e)
   })
+
+  // ---- Cây điều phối: ghi nhận ai giao việc cho ai, model gì, từng bước ----
+
+  // Subagent bắt đầu: thêm nút con dưới phiên/agent cha.
+  on('agent.spawn', async ($, e, next) => {
+    const res = await next(e)
+    if (res.deny !== undefined || !res.agentId || (await isWorker($))) return res
+    if (!e.parentAgentId) await quiet(ensureMain($, e.parentModel))
+    await quiet(addNode($, {
+      id: res.agentId,
+      parent: e.parentAgentId ?? 'main',
+      kind: 'subagent',
+      title: e.description || e.subagentType,
+      model: res.model,
+      agentType: e.subagentType,
+      toolUseId: e.tool_use_id,
+    }))
+    return res
+  })
+
+  // Subagent xong / lỗi / bị dừng.
+  on('agent.report', async ($, e, next) => {
+    const res = await next(e)
+    if (!(await isWorker($))) await quiet(endNode($, e.agentId, e.status === 'completed' ? 'ok' : 'err'))
+    return res
+  })
+
+  // Mỗi lần gọi tool: một bước của nút đang chạy nó (phiên chính hoặc subagent);
+  // đồng thời theo dõi review: có sửa file → chưa review; reviewer chạy xong → đã review.
+  on('tool.call', async ($, e, next) => {
+    if (await isWorker($)) return next(e)
+    if (e.tool === 'Agent' || e.tool === TOOL_FULL) {
+      const res = await next(e)
+      const failed = res.deny !== undefined || !!res.isError
+      if (e.tool === 'Agent') {
+        // Agent xong mà không có agent.report (vd bị từ chối): đóng nút theo lời gọi.
+        const n = e.tool_use_id ? await nodeByToolUse($, e.tool_use_id).catch(() => undefined) : undefined
+        if (n && n.state === 'run') await quiet(endNode($, n.id, failed ? 'err' : 'ok'))
+        if (!failed && /reviewer$/.test(String((e as { subagent_type?: unknown }).subagent_type ?? ''))) {
+          nudges = 0
+          await update($, dirty, () => false)
+          await refreshStatus($)
+        }
+      }
+      return res
+    }
+    const nodeId = e.agentId ?? 'main'
+    const stepId = e.tool_use_id || `${e.tool}-${++stepSeq}`
+    await quiet(addStep($, nodeId, { id: stepId, tool: e.tool, label: stepLabel(e as unknown as Record<string, unknown>), state: 'run' }))
+    try {
+      const res = await next(e)
+      const failed = res.deny !== undefined || !!res.isError
+      await quiet(endStep($, nodeId, stepId, failed ? 'err' : 'ok'))
+      if (!failed && EDIT_TOOLS.has(e.tool)) {
+        nudges = 0
+        await update($, dirty, () => true)
+        await refreshStatus($)
+      }
+      return res
+    } catch (err) {
+      await quiet(endStep($, nodeId, stepId, 'err'))
+      throw err
+    }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => renderPane($, e))
 
   // Quy tắc luôn có trong system prompt. Phiên chính (đã bị ẩn Edit): điều phối.
   // Subagent có cả Agent lẫn Edit: tự đánh giá, việc còn lớn thì chia tiếp.
@@ -254,25 +387,6 @@ export const register: Register = on => {
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     if (e.agentId || !BASH_WRITE.test(e.command) || (await isWorker($)) || !(await read($, enabled))) return next(e)
     return { deny: `[${P}] Phiên điều phối không tự ghi/sửa file (kể cả qua Bash). Giao việc bằng tool ${TOOL} (cho_sua=true). Người dùng có thể tắt bằng /conductor off.` }
-  })
-
-  // Theo dõi: có sửa file → chưa review; reviewer chạy xong → đã review.
-  on('tool.call', async ($, e, next) => {
-    const res = await next(e)
-    if (res.deny !== undefined || res.isError) return res
-    if (EDIT_TOOLS.has(e.tool)) {
-      nudges = 0
-      await update($, dirty, () => true)
-      await refreshStatus($)
-    } else if (e.tool === 'Agent') {
-      const type = String((e as { subagent_type?: unknown }).subagent_type ?? '')
-      if (/reviewer$/.test(type)) {
-        nudges = 0
-        await update($, dirty, () => false)
-        await refreshStatus($)
-      }
-    }
-    return res
   })
 
   // Hết lượt của phiên chính mà còn code chưa review: tự xếp một lượt nhắc (tối đa MAX_NUDGES lần mỗi lần sửa).
@@ -301,7 +415,7 @@ export const register: Register = on => {
   // Tool giao việc qua cswap.
   on('tool.run', { tool: TOOL_FULL }, async ($, e) => {
     const input = e as unknown as { viec: string; muc: string; cho_sua: boolean; tai_khoan?: number; tiep_phien?: string }
-    const model = MODEL[input.muc] ?? 'sonnet'
+    const model = CFG.model[input.muc] ?? 'sonnet'
     const text = (t: string) => ({ result: t })
 
     let accounts: Account[]
@@ -317,15 +431,29 @@ export const register: Register = on => {
     if (input.cho_sua) argv.push('--permission-mode', 'acceptEdits')
     if (input.tiep_phien) argv.push('--resume', input.tiep_phien)
 
+    const nodeId = `cli-${e.tool_use_id || ++stepSeq}`
+    await quiet(addNode($, {
+      id: nodeId,
+      parent: e.agentId ?? 'main',
+      kind: 'cli',
+      title: input.viec.split(/\r?\n/)[0]?.slice(0, 80) ?? '',
+      model,
+      account: account.number,
+      toolUseId: e.tool_use_id,
+    }))
     await update($, running, n => n + 1)
     await refreshStatus($)
     try {
-      const w = await runWorker($, argv, input.viec, `${model}@${account.number}`)
+      const w = await runWorker($, argv, input.viec, `${model}@${account.number}`, {
+        start: (id, tool, label) => quiet(addStep($, nodeId, { id, tool, label, state: 'run' })),
+        end: (id, isError) => quiet(endStep($, nodeId, id, isError ? 'err' : 'ok')),
+      })
+      await quiet(endNode($, nodeId, w.how === 'xong' ? 'ok' : w.how === 'loi' ? 'err' : 'hang', w.cost))
       if (input.cho_sua) await update($, dirty, () => true)
       const state = {
         xong: 'xong',
-        treo: `bị ngắt vì không có hoạt động ${IDLE_MS / 60_000} phút (treo)`,
-        tran: `bị ngắt vì vượt trần ${HARD_MS / 60_000} phút`,
+        treo: `bị ngắt vì không có hoạt động ${CFG.idleMs / 60_000} phút (treo)`,
+        tran: `bị ngắt vì vượt trần ${CFG.hardMs / 60_000} phút`,
         loi: `lỗi (exit ${w.code ?? '?'})`,
       }[w.how]
       const lines = [
@@ -354,6 +482,17 @@ export const register: Register = on => {
 
   on('command.run', { command: P }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
+    if (arg === 'panel' || arg === '') {
+      const r = await $.ui.open({ id: PANE, title: 'Conductor' })
+      if (arg === 'panel') return { text: r.isPlaced ? 'Đã mở pane Conductor.' : 'Giao diện này không hiển thị pane; dùng /conductor status.' }
+    }
+    if (arg === 'clear') {
+      await update($, tree, (t): Record<string, ConductorNode> => {
+        const m = t['main']
+        return m ? { main: { ...m, steps: [], stepCount: 0 } } : {}
+      })
+      return { text: 'Đã xoá cây điều phối.' }
+    }
     if (arg === 'on' || arg === 'off') {
       await update($, enabled, () => arg === 'on')
       if (arg === 'off') await update($, dirty, () => false)

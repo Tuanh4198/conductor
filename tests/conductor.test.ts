@@ -83,9 +83,9 @@ test('/conductor off tắt chặn Edit và chặn kết thúc', async ($, on) =>
   mock.env(on, {})
   on('tool.offer', () => ({ isOffered: true }))
   on('command.run', () => ({ text: '' }))
-  await $.command.run({ command: 'conductor', args: 'off' })
+  await $.command.run({ command: 'conductor', args: 'off' } as never)
   expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider: { kind: 'engine' } as never })).isOffered).toBe(true)
-  await $.command.run({ command: 'conductor', args: 'on' })
+  await $.command.run({ command: 'conductor', args: 'on' } as never)
   expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider: { kind: 'engine' } as never })).isOffered).toBe(false)
 })
 
@@ -222,4 +222,86 @@ test('phiên chính: Bash ghi file bị từ chối, Bash đọc vẫn chạy; s
   expect((await run('git diff')).deny).toBeUndefined()
   expect((await run('npm test > /dev/null 2>&1')).deny).toBeUndefined()
   expect((await run("printf 'x' > hello.txt", 'a1')).deny).toBeUndefined()
+})
+
+// ---- Cây điều phối + pane ----
+
+const PANE = {
+  plugin: 'conductor',
+  component: 'Pane',
+  requestId: 'conductor-tree',
+  props: { title: 'Conductor', isFocused: false, bodyColumns: 160, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+} as const
+
+/** Tầng nền chung cho test cây: đồng hồ, trạng thái, spawn/report subagent. */
+function treeBase(on: On, withStatus = true) {
+  mock.env(on, {})
+  mock.clock(on)
+  if (withStatus) on('ui.status', () => ({ value: undefined }))
+  on('tool.call', () => ({ result: {} as never }))
+  on('agent.spawn', (_$, e) => ({ model: e.subagentType.endsWith('search') ? 'claude-haiku-5-5' : 'claude-sonnet-5-5', agentId: `ag-${e.description}` }) as never)
+  on('agent.report', (_$, e) => ({ text: e.text }) as never)
+}
+
+const spawn = ($: { agent: { spawn: (x: never) => Promise<unknown> } }, description: string, subagentType: string, parentAgentId?: string) =>
+  $.agent.spawn({ description, subagentType, prompt: 'x', parentModel: 'claude-opus-5-5', tool_use_id: `tu-${description}`, ...(parentAgentId ? { parentAgentId } : {}) } as never)
+
+test('cây: subagent dưới phiên chính, subagent cháu dưới subagent, bước theo agentId, report đóng nút', async ($, on) => {
+  treeBase(on)
+  await spawn($, 'Sua API', 'conductor:coder')
+  await spawn($, 'Tim noi goi', 'conductor:search', 'ag-Sua API')
+  await $.tool.call({ tool: 'Read', file_path: 'C:/repo/handler/om_order.go', agentId: 'ag-Sua API', tool_use_id: 'r1' } as never)
+  await $.tool.call({ tool: 'Grep', pattern: 'OmOrder', agentId: 'ag-Tim noi goi', tool_use_id: 'g1' } as never)
+  await $.agent.report({ agentId: 'ag-Tim noi goi', subagentType: 'conductor:search', status: 'completed', text: 'ok', provider: { plugin: 'conductor', tier: 'user' } } as never)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /Điều phối · claude-opus-5-5/ }))).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /conductor:coder · claude-sonnet-5-5/ }))).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /✓ conductor:search · claude-haiku-5-5/ }))).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /Read handler\/om_order\.go/ }))).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /Grep OmOrder/ }))).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('pane: bấm thẻ để thu gọn / mở các bước', async ($, on) => {
+  treeBase(on)
+  await spawn($, 'Sua API', 'conductor:coder')
+  await $.tool.call({ tool: 'Read', file_path: 'a/b.go', agentId: 'ag-Sua API', tool_use_id: 'r1' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeDefined()
+  await ui.press({ key: 'toggle-ag-Sua API' })
+  expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeUndefined()
+  await ui.press({ key: 'toggle-ag-Sua API' })
+  expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('cây: giao_viec tạo nút CLI có model, tài khoản và từng bước của worker', async ($, on) => {
+  treeBase(on, false)
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [
+    '{"type":"system","subtype":"init","session_id":"s-9"}',
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"src/app/page.tsx"}}]}}',
+    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}',
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"npm test"}}]}}',
+    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true}]}}',
+    '{"type":"result","result":"XONG","total_cost_usd":0.05,"session_id":"s-9"}',
+  ])
+  await $.tool.run({ tool: TOOL, viec: 'Sửa trang chủ\nchi tiết...', muc: 'thuong', cho_sua: true, tool_use_id: 'tu-cli' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /✓ CLI · sonnet@TK3/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Sửa trang chủ$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /✓ Edit app\/page\.tsx/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /✗ Bash npm test/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /0\.05 USD/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('cấu hình: model theo mức và ngưỡng quota lấy từ userConfig', { options: { modelThuong: 'claude-sonnet-5-5', max5h: 30 } }, async ($, on) => {
+  treeBase(on, false)
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 40, d7: 10 }, { h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'thuong', cho_sua: false } as never)
+  // TK3 40% vượt ngưỡng 30% → chọn TK2; model lấy từ cấu hình.
+  expect(spawned[0]?.slice(0, 7)).toEqual(['cswap', 'run', '2', '--', '-p', '--model', 'claude-sonnet-5-5'])
 })

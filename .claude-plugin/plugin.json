@@ -1,6 +1,62 @@
 {
   "name": "conductor",
-  "version": "0.1.0",
-  "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap.",
-  "types": "./types/index.d.ts"
+  "version": "0.2.0",
+  "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap; pane cây điều phối.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "openPanel": {
+      "type": "boolean",
+      "title": "Tự mở pane cây điều phối",
+      "description": "Mở pane Conductor khi bắt đầu phiên (vẫn mở tay được bằng /conductor panel).",
+      "default": true
+    },
+    "modelNhe": {
+      "type": "string",
+      "title": "Model cho việc mức nhe",
+      "description": "Alias hoặc id model cho giao_viec mức nhe.",
+      "default": "haiku"
+    },
+    "modelThuong": {
+      "type": "string",
+      "title": "Model cho việc mức thuong",
+      "description": "Alias hoặc id model cho giao_viec mức thuong.",
+      "default": "sonnet"
+    },
+    "modelKho": {
+      "type": "string",
+      "title": "Model cho việc mức kho",
+      "description": "Alias hoặc id model cho giao_viec mức kho.",
+      "default": "opus"
+    },
+    "max5h": {
+      "type": "number",
+      "title": "Ngưỡng quota 5 giờ (%)",
+      "description": "Tài khoản dùng từ mức này trở lên trong cửa sổ 5 giờ thì không giao thêm.",
+      "default": 85
+    },
+    "max7d": {
+      "type": "number",
+      "title": "Ngưỡng quota 7 ngày (%)",
+      "description": "Tài khoản dùng từ mức này trở lên trong cửa sổ 7 ngày thì không giao thêm.",
+      "default": 90
+    },
+    "activePenalty": {
+      "type": "number",
+      "title": "Điểm phạt tài khoản đang đăng nhập",
+      "description": "Cộng vào % quota của tài khoản đang chạy phiên điều phối để ưu tiên tài khoản khác.",
+      "default": 15
+    },
+    "idleMinutes": {
+      "type": "number",
+      "title": "Phút im lặng coi là treo",
+      "description": "Worker không có output trong chừng này phút thì bị ngắt (có session_id để làm tiếp).",
+      "default": 5
+    },
+    "hardMinutes": {
+      "type": "number",
+      "title": "Trần thời gian một worker (phút)",
+      "description": "Ngắt worker chạy quá chừng này phút dù vẫn có output.",
+      "default": 90
+    }
+  }
 }
