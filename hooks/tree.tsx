@@ -315,6 +315,8 @@ export async function renderPane(
   const busy = await read($, quotaBusy)
   const prio = await readPrio($)
   const hideEmail = await readHideEmail($)
+  /** Surface cắt được lớp `absolute` theo `overflow="hidden"` (đã thấy đúng trên terminal, desktop). */
+  const clipsRail = e.surface === 'terminal' || e.surface === 'desktop'
   await read($, tick) // đăng ký vẽ lại theo nhịp (việc đang chạy, mỗi phút để "X' trước" tăng)
   const now = await $.clock.now()
   // Việc trước đó của thư mục hiện tại (nhật ký ở $.store, không tự báo vẽ lại: ghi xong thì tăng `tick`).
@@ -417,6 +419,17 @@ export async function renderPane(
    */
   const rail = (id: string, kind: RailKind, rows: number) => {
     const g = RAIL[kind]
+    // VS Code (và mobile) không cắt lớp `absolute` theo `overflow="hidden"`: dải │ làm hàng cao vọt. Ở đó chỉ vẽ đầu nhánh,
+    // trong cột đủ rộng (+1 ô) và không bọc dòng, để ├─▶ không bị tách hai dòng; thụt lề của hàng vẫn giữ.
+    if (!clipsRail) {
+      return (
+        <Box key={`rail-${id}`} mono width={g.head.length + 1} flexShrink={0}>
+          <Text key={`rail-${id}-head`} color="subtle" wrap="truncate-end">
+            {g.head}
+          </Text>
+        </Box>
+      )
+    }
     return (
       <Box key={`rail-${id}`} mono width={g.head.length} flexShrink={0} position="relative" overflow="hidden">
         <Box position="absolute" top={0} left={0} flexDirection="column">

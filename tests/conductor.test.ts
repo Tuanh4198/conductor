@@ -1065,7 +1065,21 @@ test('cây: việc con của Điều phối xếp dọc (├─▶ / └─▶ +
   }
   await spawn($, 'B', 'conductor:search')
   await spawn($, 'C', 'conductor:search')
-  for (const surface of SURFACES) {
+  // VS Code không cắt lớp absolute: chỉ đầu nhánh, cột rộng hơn đầu nhánh 1 ô, không có dải │, không absolute / overflow.
+  {
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(await count(ui, /^├─▶$/)).toBe(2)
+    expect(await count(ui, /^└─▶$/)).toBe(1)
+    expect(await count(ui, /│/)).toBe(0)
+    const rail = await ui.find({ key: 'rail-ag-B' })
+    expect(rail?.props.overflow).toBeUndefined()
+    expect(rail?.props.position).toBeUndefined()
+    expect(rail?.props.width).toBe(4)
+    expect((await ui.find({ type: 'Text', text: /^├─▶$/ }))?.props.wrap).toBe('truncate-end')
+    expect((await ui.find({ key: 'root-kids' }))?.props.marginLeft).toBe(2)
+    await ui.unmount()
+  }
+  for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await count(ui, /^├─▶$/)).toBe(2)
     expect(await count(ui, /^└─▶$/)).toBe(1)

@@ -46,7 +46,7 @@ TK4                                       ⊘ không dùng  (không có email, h
       ╰─────────────────────────────╯
 ```
 
-Từ 0.8.0: việc con của Điều phối xếp dọc ngay dưới thẻ Điều phối (cháu vẫn xếp ngang), mới nhất lên đầu ở mọi tầng; đường nối co giãn theo chiều cao thật của hàng nên không lệch; nút **👁 Ẩn mail** (`toggle-email`, lưu `$.store` khoá `hideEmail`) đổi email thành `TK{số}` / "tài khoản app Claude".
+Từ 0.8.0: việc con của Điều phối xếp dọc ngay dưới thẻ Điều phối (cháu vẫn xếp ngang), mới nhất lên đầu ở mọi tầng; đường nối co giãn theo chiều cao thật của hàng nên không lệch (0.8.1: VS Code không cắt được lớp chữ thừa nên chỉ vẽ đầu nhánh `├─▶` / `└─▶`, không có đường dọc); nút **👁 Ẩn mail** (`toggle-email`, lưu `$.store` khoá `hideEmail`) đổi email thành `TK{số}` / "tài khoản app Claude".
 
 Thẻ CLI hiện email tài khoản ở dòng mờ; tiêu đề chỉ có `@TK{số}` khi tài khoản không có email. Việc `review` / `tra-cuu` / `y-kien` có nhãn riêng: `CLI review · sonnet`.
 
