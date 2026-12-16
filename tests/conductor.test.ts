@@ -8,7 +8,7 @@ const ACCOUNTS = (a3: { h5: number; d7: number }, a2 = { h5: 34, d7: 11 }) =>
   JSON.stringify({
     schemaVersion: 1,
     accounts: [
-      { number: 2, active: true, usageStatus: 'ok', usage: { fiveHour: { pct: a2.h5 }, sevenDay: { pct: a2.d7 } } },
+      { number: 2, email: 'a@example.com', organizationName: 'Org A', active: true, usageStatus: 'ok', usage: { fiveHour: { pct: a2.h5 }, sevenDay: { pct: a2.d7 } } },
       { number: 3, active: false, usageStatus: 'ok', usage: { fiveHour: { pct: a3.h5, resetsAt: '2026-12-15T20:00:00Z' }, sevenDay: { pct: a3.d7 } } },
       { number: 4, active: false, usageStatus: 'relogin_required', usage: null },
     ],
@@ -313,24 +313,27 @@ const T0 = Date.parse('2026-12-15T10:00:00Z')
 
 /** Giả lập cswap có đếm số lần `list` và có thể báo lỗi. */
 function countingCswap(on: On, list: string) {
-  const state = { reads: 0, fail: false, exitCode: 0 }
+  const state = { reads: 0, fail: false, exitCode: 0, list }
   on('ui.status', () => ({ value: undefined }))
   on('command.run', () => ({ text: '' }))
   on('process.run', async (_$, e) => {
     if (e.argv[0] !== 'cswap') return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     state.reads++
     if (state.fail) return { value: { exitCode: 1, stdout: '', stderr: 'cswap hỏng', isStdoutTruncated: false, isStderrTruncated: false } }
-    return { value: { exitCode: state.exitCode, stdout: list, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: state.exitCode, stdout: state.list, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   return state
 }
 
 /** Mở phiên để đăng ký hẹn giờ mỗi phút của plugin. */
-async function startSession($: { session: { start: (x: never) => Promise<unknown> } }, on: On) {
+function stubSession(on: On) {
   on('command.register', () => ({ value: undefined }) as never)
   on('tool.register', () => ({ value: undefined }) as never)
   on('ui.open', () => ({ value: { isPlaced: true } }) as never)
   on('session.start', () => ({ cwd: 'C:/repo' }) as never)
+}
+/** Gọi session.start (stand-in phải đăng ký trước bằng stubSession, trước lần gọi `$` đầu tiên). */
+async function startSession($: { session: { start: (x: never) => Promise<unknown> } }) {
   await $.session.start({ source: 'startup', cwd: 'C:/repo' } as never)
 }
 
@@ -344,7 +347,9 @@ test('pane: danh sách tài khoản với % còn lại, giờ đặt lại; cầ
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /TÀI KHOẢN · cập nhật 0' trước/ })).toBeDefined()
   expect((await ui.find({ key: 'quota-refresh' }))?.type).toBe('Button')
-  expect((await ui.find({ type: 'Text', text: /^TK2\*  5h còn 66% · 7d còn 89%$/ }))?.props.color).toBeUndefined()
+  // TK2 có email: dòng 1 "TK2* email" (đậm vì đang đăng nhập), dòng 2 thụt vào là quota.
+  expect((await ui.find({ type: 'Text', text: /^TK2\* a@example\.com$/ }))?.props.bold).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /^\s+5h còn 66% · 7d còn 89%$/ }))?.props.color).toBeUndefined()
   // TK3: 5h dùng 90% ≥ ngưỡng 85% → vàng; đặt lại 20:00Z = 03:00 giờ VN, trong vòng 24 giờ nên chỉ có HH:mm.
   const tk3 = await ui.find({ type: 'Text', text: /^TK3  5h còn 10% · 7d còn 80%  ↻03:00$/ })
   expect(tk3?.props.color).toBe('warning')
@@ -357,7 +362,8 @@ test('đọc không ép: trong TTL không gọi cswap lại, quá TTL thì gọi
   mock.env(on, {})
   const clock = mock.clock(on, { now: T0 })
   const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
-  await startSession($, on)
+  stubSession(on)
+  await startSession($)
   await clock.settle()
   expect(st.reads).toBe(1) // session.start đọc ép
   await clock.advance(60_000 * 4) // 4 lần hẹn giờ mỗi phút, còn trong TTL 5 phút
@@ -383,7 +389,8 @@ test('ép đọc khi lần đọc không ép đang bị TTL bỏ qua: cswap vẫ
   mock.env(on, {})
   const clock = mock.clock(on, { now: T0 })
   const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
-  await startSession($, on)
+  stubSession(on)
+  await startSession($)
   await clock.settle()
   expect(st.reads).toBe(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -392,6 +399,46 @@ test('ép đọc khi lần đọc không ép đang bị TTL bỏ qua: cswap vẫ
   await advancing
   await clock.settle()
   expect(st.reads).toBe(2)
+  await ui.unmount()
+})
+
+test('JSON hợp lệ nhưng không có accounts: ghi quotaErr, giữ dữ liệu cũ', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, ACCOUNTS({ h5: 40, d7: 20 }))
+  await status($)
+  st.list = 'thông báo lạ\n{"error":"boom"}\n'
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'quota-refresh' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota: .*accounts/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^TK3  5h còn 60%/ })).toBeDefined()
+  await ui.unmount()
+})
+
+// TTL 0: mỗi lần hẹn giờ phút bắn là một lần đọc cswap thật, nên số lần đọc = số hẹn giờ còn sống × số phút.
+test('session.start lần hai huỷ hẹn giờ cũ: mỗi phút chỉ một lần đọc', { options: { quotaRefreshMinutes: 0 } }, async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubSession(on) // mọi stand-in đăng ký trước lần gọi `$` đầu tiên
+  await startSession($)
+  await clock.settle()
+  await startSession($)
+  await clock.settle()
+  const base = st.reads
+  await clock.advance(60_000 * 3)
+  // Một hẹn giờ sống → 3 lần đọc sau 3 phút; hẹn giờ cũ không huỷ thì ra 6.
+  expect(st.reads - base).toBe(3)
+})
+
+test('thẻ CLI có dòng mờ email của tài khoản worker', async ($, on) => {
+  treeBase(on, false)
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 2, tool_use_id: 'tu-e' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /✓ CLI · haiku@TK2/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^a@example\.com$/ })).toBeDefined() // dòng email trong thẻ CLI (hoặc dòng đầu của tài khoản)
   await ui.unmount()
 })
 

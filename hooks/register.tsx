@@ -93,6 +93,8 @@ Bạn là worker được giao việc. Trước khi làm, tự đánh giá:
 type Usage = { pct?: number | null; resetsAt?: string } | null | undefined
 type RawAccount = {
   number: number
+  email?: string | null
+  organizationName?: string | null
   active?: boolean
   usageStatus?: string
   usage?: { fiveHour?: Usage; sevenDay?: Usage } | null
@@ -130,11 +132,15 @@ function pickAccount(accounts: Account[], forced?: number): { account?: Account;
 async function readAccounts($: Api): Promise<Account[]> {
   const list = await $.process.run(['cswap', 'list', '--json'], { timeoutMs: 60_000 })
   // cswap có thể in thêm dòng thông báo và thoát mã khác 0 mà vẫn có JSON: chỉ cần khối JSON đọc được.
-  const start = list.stdout.indexOf('{')
+  // Khối JSON: từ dòng đầu tiên bắt đầu bằng '{' đến '}' cuối cùng.
+  const start = list.stdout.search(/^[ \t]*\{/m)
+  const end = list.stdout.lastIndexOf('}')
   let raw: RawAccount[]
   try {
-    if (start < 0) throw new Error('không có JSON')
-    raw = (JSON.parse(list.stdout.slice(start)) as { accounts?: RawAccount[] }).accounts ?? []
+    if (start < 0 || end < start) throw new Error('không có JSON')
+    const parsed = JSON.parse(list.stdout.slice(start, end + 1)) as { accounts?: unknown }
+    if (!Array.isArray(parsed.accounts)) throw new Error('JSON không có mảng accounts')
+    raw = parsed.accounts as RawAccount[]
   } catch (err) {
     const se = list.stderr.trim().slice(0, 150)
     throw new Error(`cswap không trả JSON đọc được (mã ${list.exitCode}${se ? `, ${se}` : ''}): ${String(err).slice(0, 80)}`)
@@ -142,6 +148,8 @@ async function readAccounts($: Api): Promise<Account[]> {
   const pct = (u: Usage) => (u?.pct != null ? u.pct : undefined)
   return raw.map(a => {
     const out: Account = { number: a.number, active: !!a.active, status: a.usageStatus ?? '?', hasUsage: !!a.usage }
+    if (typeof a.email === 'string' && a.email.trim()) out.email = a.email.trim()
+    if (typeof a.organizationName === 'string' && a.organizationName.trim()) out.org = a.organizationName.trim()
     const h5 = pct(a.usage?.fiveHour)
     const d7 = pct(a.usage?.sevenDay)
     if (h5 !== undefined) out.h5 = h5
@@ -183,7 +191,7 @@ async function refreshAccounts($: Api, force = false): Promise<string> {
     if (!force) {
       const now = await $.clock.now().catch(() => 0)
       const at = await read($, quotaAt)
-      if (at > 0 && now > 0 && now - at < CFG.quotaTtlMs) return ''
+      if (at > 0 && now >= at && now - at < CFG.quotaTtlMs) return '' // đồng hồ lùi (now < at) thì đọc lại
     }
     if (reading) return await reading
     const run = (async () => {
@@ -323,7 +331,8 @@ function quiet(p: Promise<unknown>): Promise<void> {
   )
 }
 let stepSeq = 0
-let timersStarted = false
+/** Hẹn giờ của phiên hiện tại (huỷ và đăng ký lại ở mỗi session.start). */
+const timers: { cancel: () => void }[] = []
 
 async function isWorker($: Api): Promise<boolean> {
   return (await $.env.get('CONDUCTOR_WORKER')) === '1'
@@ -355,23 +364,32 @@ export const register: Register = (on, options) => {
     await refreshStatus($)
     void refreshAccounts($, true)
     if (CFG.openPanel) void $.ui.open({ id: PANE, title: 'Conductor' }).catch(() => undefined)
-    if (!timersStarted) {
-      timersStarted = true // mỗi hẹn giờ chỉ đăng ký một lần cho mỗi bản module
-      // Mỗi phút gọi đọc không ép: chỉ thật sự chạy cswap khi quá TTL; vẽ lại để "X' trước" tăng dần.
+    // Mỗi session.start đăng ký lại: huỷ hẹn giờ cũ trước để không chồng.
+    for (const h of timers.splice(0)) {
+      try {
+        h.cancel()
+      } catch {
+        /* hẹn giờ đã dừng */
+      }
+    }
+    // Mỗi phút gọi đọc không ép: chỉ thật sự chạy cswap khi quá TTL; vẽ lại để "X' trước" tăng dần.
+    timers.push(
       $.clock.every(60_000, () => {
         void (async () => {
           await refreshAccounts($)
           await update($, tick, n => n + 1)
         })().catch(() => undefined)
-      })
-      // Vẽ lại mỗi 5 giây khi có việc đang chạy (thời gian chạy tăng dần).
+      }),
+    )
+    // Vẽ lại mỗi 5 giây khi có việc đang chạy (thời gian chạy tăng dần).
+    timers.push(
       $.clock.every(5_000, () => {
         void (async () => {
           const t = await read($, tree)
           if (Object.values(t).some(n => n.id !== 'main' && n.state === 'run')) await update($, tick, n => n + 1)
         })().catch(() => undefined)
-      })
-    }
+      }),
+    )
     return next(e)
   })
 
@@ -580,7 +598,7 @@ export const register: Register = (on, options) => {
     let quota = (await read($, accounts))
       .map(
         a =>
-          `- Tài khoản ${a.number}${a.active ? ' (đang đăng nhập)' : ''}: ${
+          `- Tài khoản ${a.number}${a.email ? ` ${a.email}` : ''}${a.active ? ' (đang đăng nhập)' : ''}: ${
             a.status === 'ok' && a.hasUsage
               ? `5 giờ ${a.h5 ?? '?'}%, 7 ngày ${a.d7 ?? '?'}%`
               : `không dùng được (${a.status})`

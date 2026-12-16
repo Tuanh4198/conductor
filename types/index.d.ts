@@ -34,6 +34,10 @@ export type ConductorNode = {
 export type QuotaAccount = {
   number: number
   active: boolean
+  /** Email đăng nhập của tài khoản (chỉ để hiển thị trong pane và /conductor status). */
+  email?: string
+  /** Tên tổ chức (organizationName) nếu có. */
+  org?: string
   /** usageStatus của cswap: 'ok', 'relogin_required', … */
   status: string
   /** cswap có trả đối tượng usage (kể cả khi thiếu % từng cửa sổ). */

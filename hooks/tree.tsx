@@ -146,6 +146,9 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
 
   const toggle = (id: string) => update($, collapsed, c => (c.includes(id) ? c.filter(x => x !== id) : [...c, id]))
 
+  /** Email của tài khoản worker CLI, nếu có trong dữ liệu quota. */
+  const cliEmail = (n: ConductorNode) => (n.kind === 'cli' && n.account !== undefined ? accs.find(a => a.number === n.account)?.email : undefined)
+
   const card = (n: ConductorNode) => {
     const open = !closed.has(n.id)
     const who =
@@ -159,6 +162,7 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
           {ICON[n.state]} {who}
         </Text>
         {n.kind !== 'main' && <Text wrap="truncate-end">{n.title}</Text>}
+        {cliEmail(n) && <Text dimColor wrap="truncate-end">{cliEmail(n)}</Text>}
         <Button key={`toggle-${n.id}`} plain onPress={() => toggle(n.id)}>
           <Text dimColor>{meta}</Text>
         </Button>
@@ -216,7 +220,8 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
         </Button>
       </Box>
       {accs.map(a => {
-        const over = (a.h5 ?? 0) >= quotaOpts.max5h || (a.d7 ?? 0) >= quotaOpts.max7d
+        // Khớp pickAccount: thiếu usage hoặc thiếu pct coi như đã dùng 100%.
+        const over = !a.hasUsage || (a.h5 ?? 100) >= quotaOpts.max5h || (a.d7 ?? 100) >= quotaOpts.max7d
         const head = `TK${a.number}${a.active ? '*' : ''}`
         const body =
           a.status === 'ok'
@@ -224,10 +229,24 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
             : a.status === 'relogin_required'
               ? 'cần đăng nhập lại'
               : a.status
+        const color = a.status !== 'ok' ? 'error' : over ? 'warning' : undefined
+        if (!a.email) {
+          return (
+            <Text key={`acc-${a.number}`} color={color} wrap="truncate-end">
+              {`${head}  ${body}`}
+            </Text>
+          )
+        }
+        // Có email: dòng 1 là tài khoản (đậm nếu đang đăng nhập), dòng 2 là quota, thụt vào.
         return (
-          <Text key={`acc-${a.number}`} color={a.status !== 'ok' ? 'error' : over ? 'warning' : undefined} wrap="truncate-end">
-            {`${head}  ${body}`}
-          </Text>
+          <Box key={`acc-${a.number}`} flexDirection="column" flexShrink={0}>
+            <Text bold={a.active} wrap="truncate-end">
+              {`${head} ${a.email}`}
+            </Text>
+            <Text color={color} wrap="truncate-end">
+              {`  ${body}`}
+            </Text>
+          </Box>
         )
       })}
       {qErr && <Text dimColor wrap="truncate-end">{`Lỗi đọc quota: ${qErr}`}</Text>}

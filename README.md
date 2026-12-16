@@ -21,14 +21,18 @@ Pane:
 ```
 CONDUCTOR · 2 đang chạy · 4 việc
 TÀI KHOẢN · cập nhật 2' trước ↻
-TK2*  5h còn 84% · 7d còn 86%  ↻03:00
-TK3  5h còn 10% · 7d còn 80%  ↻04:30      (vàng: quá ngưỡng)
-TK4  cần đăng nhập lại                     (đỏ)
+TK2* a@example.com                          (đậm: đang đăng nhập)
+  5h còn 84% · 7d còn 86%  ↻03:00
+TK3 b@example.com
+  5h còn 10% · 7d còn 80%  ↻04:30           (vàng: quá ngưỡng)
+TK4 c@example.com
+  cần đăng nhập lại                         (đỏ)
 ╭ ● Điều phối · opus ──╮──┬─▶ ╭ ✓ conductor:search · haiku ╮
 │ ▾ 3 bước · 4'10      │  │   │ Tìm nơi gọi om-order        │
 ╰──────────────────────╯  │   ╰─────────────────────────────╯
                           ├─▶ ╭ ● CLI · sonnet@TK2 ─────────╮──▶ ╭ ● conductor:search · haiku ╮
                           │   │ Sửa API om-order            │    ╰─────────────────────────────╯
+                          │   │ a@example.com               │
                           │   │ ▾ 7 bước · 6'02 · ~0.12 USD │
                           │   │ ✓ Edit handler/om_order.go  │
                           │   │ ● Bash go test ./...        │
