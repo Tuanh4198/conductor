@@ -1,9 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { ConductorJob, ConductorNode, PrioLevel, PrioMap, QuotaAccount } from '../types'
-import { BEAT_MS, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob } from './journal.tsx'
-import { PANE, addNode, addStep, endNode, endStep, ensureMain, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
+import type { ConductorJob, ConductorNode, JobKind, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import { BEAT_MS, KIND_LABEL, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob } from './journal.tsx'
+import { PANE, addNode, addStep, endNode, endStep, ensureMain, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
 
 type Api = EngineInterface
 
@@ -15,6 +15,7 @@ const TOOL_LIST_FULL = `mcp__${P}__${TOOL_LIST}`
 
 const enabled = atom({ plugin: 'conductor', key: 'enabled' } as const, true)
 const dirty = atom({ plugin: 'conductor', key: 'dirty' } as const, false)
+const lastEditMuc = atom({ plugin: 'conductor', key: 'lastEditMuc' } as const, '')
 const running = atom({ plugin: 'conductor', key: 'running' } as const, 0)
 // Cùng địa chỉ với atom trong tree.tsx (trình kiểm tra cần atom khai báo trong chính file dùng nó).
 const tree = atom({ plugin: 'conductor', key: 'tree' } as const, {} as Record<string, ConductorNode>, { shape: 'tree-1' })
@@ -23,6 +24,9 @@ const quotaAt = atom({ plugin: 'conductor', key: 'quotaAt' } as const, 0)
 const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, '')
 const quotaBusy = atom({ plugin: 'conductor', key: 'quotaBusy' } as const, false)
 const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
+const curVersion = atom({ plugin: 'conductor', key: 'curVersion' } as const, '')
+const latestVersion = atom({ plugin: 'conductor', key: 'latestVersion' } as const, '')
+const updatePhase = atom({ plugin: 'conductor', key: 'updatePhase' } as const, '')
 
 /** Tool phiên chính không được dùng: buộc giao cho worker. */
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
@@ -64,26 +68,43 @@ function readCfg(o: PluginOptions): Cfg {
   }
 }
 
+/** Quy tắc khi không giao được qua cswap: hỏi người dùng thay vì lặng lẽ dùng subagent (tốn quota tài khoản điều phối). */
+const ASK_USER = `Khi ${TOOL} báo không giao được (mọi tài khoản quá ngưỡng / đặt không dùng / cswap lỗi): HỎI NGƯỜI DÙNG bằng một câu ngắn nêu lý do và các lựa chọn (chờ đặt lại lúc HH:mm giờ Việt Nam, dùng subagent trên tài khoản điều phối, hạ mức), KHÔNG lặng lẽ chuyển sang subagent (conductor:coder / batch / reviewer / search / advisor). Ngoại lệ: người dùng đã đồng ý dùng subagent trong hội thoại này.`
+
 const MAIN_RULES = `# Điều phối – thực thi (plugin conductor)
 Bạn là phiên ĐIỀU PHỐI. Không tự sửa file (Edit/Write đã bị ẩn); việc của bạn: hiểu yêu cầu, chia việc, giao, kiểm tra, báo kết quả.
-- MẶC ĐỊNH mọi việc làm thật (sửa code, việc hàng loạt, phân tích dài) giao bằng tool \`${TOOL}\`: chạy Claude CLI qua cswap, plugin tự chọn model theo mức (nhe=haiku, thuong=sonnet, kho=opus) và tài khoản còn quota. Không tự gõ lệnh \`cswap\` / \`claude -p\` bằng Bash. Không cần người dùng nhắc.
+- Mọi việc nặng giao bằng tool \`${TOOL}\` (Claude CLI qua cswap, chạy trên tài khoản khác nên không tốn quota tài khoản điều phối). Không tự gõ \`cswap\` / \`claude -p\` bằng Bash. Không cần người dùng nhắc. Tham số \`loai\`:
+  · lam (mặc định): sửa code, việc hàng loạt, phân tích dài; muc nhe=haiku / thuong=sonnet / kho=opus.
+  · review: kiểm git diff sau khi có code sửa (chỉ đọc, tự ép; mặc định cùng mức với worker vừa sửa). Subagent \`conductor:reviewer\` chỉ dùng khi \`${TOOL}\` không giao được.
+  · tra-cuu: tìm code, đọc tài liệu, khảo sát repo (chỉ đọc, mặc định haiku). Subagent \`conductor:search\` chỉ cho tra cứu rất nhỏ (1–2 lệnh grep / đọc) hoặc khi không giao được.
+  · y-kien: ý kiến thứ hai cho quyết định khó / kiến trúc (chỉ đọc, mặc định opus), thay cho \`conductor:advisor\`.
 - Việc độc lập thì gọi \`${TOOL}\` song song. Worker bị ngắt vì treo thì kết quả có session_id + file đã đổi: gọi lại \`${TOOL}\` với \`tiep_phien\` và cùng \`tai_khoan\` để làm tiếp.
-- Chỉ khi \`${TOOL}\` báo không giao được (hết quota, cswap lỗi) mới dùng subagent \`conductor:coder\` (sonnet) / \`conductor:batch\` (haiku) trong phiên.
-- Tra cứu nhanh chỉ đọc: subagent \`conductor:search\` (haiku), gọi song song được. Quyết định khó / kiến trúc: hỏi \`conductor:advisor\` (opus) trước khi chốt.
-- Đã có code bị sửa thì PHẢI giao \`conductor:reviewer\` kiểm trước khi kết thúc; phiên không kết thúc được khi chưa review.
+- ${ASK_USER}
+- Giữ phiên điều phối gọn: không tự đọc file dài, không dán nguyên báo cáo dài của worker; giao đi rồi chỉ tóm tắt kết quả cho người dùng.
+- Đã có code bị sửa thì PHẢI review bằng \`${TOOL}\` loai='review' trước khi kết thúc; phiên không kết thúc được khi chưa review.
 - Brief cho worker đầy đủ: mục tiêu, file liên quan, ràng buộc, cách kiểm tra. Worker không thấy hội thoại này.`
 
 const TOOL_DESCRIPTION = `Giao việc cho Claude CLI chạy qua cswap (plugin conductor tự chọn model theo mức và tài khoản còn quota; chỉ ngắt khi worker treo). Trả về kết quả cuối, session_id, file đã đổi.
 QUY TẮC (không cần người dùng nhắc):
-- Phiên chính (không có Edit/Write) là ĐIỀU PHỐI: mọi việc làm thật (sửa code, việc hàng loạt, phân tích dài) giao bằng tool này, mức nhe=haiku / thuong=sonnet / kho=opus; việc độc lập gọi song song.
+- Phiên chính (không có Edit/Write) là ĐIỀU PHỐI: giao việc nặng bằng tool này để tiết kiệm quota tài khoản điều phối. loai: 'lam' (mặc định; sửa code, việc hàng loạt, phân tích dài) | 'review' (kiểm git diff, chỉ đọc, mặc định cùng mức worker vừa sửa; conductor:reviewer chỉ khi tool không giao được) | 'tra-cuu' (tìm code, đọc tài liệu; chỉ đọc, mặc định haiku; conductor:search chỉ cho tra cứu 1–2 lệnh hoặc khi không giao được) | 'y-kien' (ý kiến thứ hai; chỉ đọc, mặc định opus). Mức nhe=haiku / thuong=sonnet / kho=opus; việc độc lập gọi song song.
 - Không tự gõ lệnh cswap / claude -p bằng Bash; luôn qua tool này.
 - Brief đầy đủ (mục tiêu, file, ràng buộc, cách kiểm tra): worker không thấy hội thoại.
 - Worker bị ngắt vì treo: gọi lại với tiep_phien = session_id và cùng tai_khoan.
 - Sau khi mở lại / reload, hoặc khi người dùng hỏi đã làm gì: gọi viec_da_giao; việc gián đoạn có session_id thì làm tiếp bằng tiep_phien.
-- Tool báo không giao được mới dùng subagent conductor:coder / conductor:batch.
-- Có code bị sửa thì phải giao subagent conductor:reviewer kiểm trước khi kết thúc.`
+- ${ASK_USER}
+- Giữ phiên điều phối gọn: không tự đọc file dài, chỉ tóm tắt kết quả worker.
+- Có code bị sửa thì phải review bằng tool này (loai='review') trước khi kết thúc.`
 
-const REVIEW_NUDGE = `[conductor] Có code đã sửa nhưng chưa review. Giao subagent conductor:reviewer kiểm diff, xử lý kết quả rồi mới báo xong. (Người dùng có thể tắt bằng /conductor off.)`
+const REVIEW_NUDGE = `[conductor] Có code đã sửa nhưng chưa review. Giao ${TOOL} loai='review' (cùng mức với worker đã sửa) kiểm diff, xử lý kết quả rồi mới báo xong; chỉ khi ${TOOL} không giao được mới hỏi người dùng (hoặc dùng subagent conductor:reviewer nếu họ đồng ý). (Người dùng có thể tắt bằng /conductor off.)`
+
+/** Lời dặn đầu brief của review (sao tinh thần từ agents/reviewer.md); loai='review' luôn chỉ đọc. */
+const REVIEW_PREFIX = `[REVIEW – CHỈ ĐỌC] Review độc lập thay đổi chưa commit của thư mục làm việc: chạy git diff, git diff --cached và đọc các file mới chưa theo dõi (git status --porcelain), đọc code xung quanh khi cần. Tìm lỗi đúng/sai, hồi quy dữ liệu, vi phạm quy tắc repo (CLAUDE.md, skill bắt buộc), lỗ hổng bảo mật trong phần đổi; chạy test nếu được phép. KHÔNG sửa file nào. Trả về danh sách theo mức (nghiêm trọng / nên sửa / nhỏ), mỗi mục có file:dòng, mô tả, kịch bản gây lỗi; không có lỗi thì trả đúng "Không thấy lỗi". Ngắn gọn, không dán lại đoạn code dài.`
+const LOOKUP_PREFIX = `[TRA CỨU – CHỈ ĐỌC] Không sửa file nào. Trả lời ngắn gọn, trọng tâm: kết luận trước, kèm file:dòng hoặc nguồn; không dán lại đoạn dài.`
+const OPINION_PREFIX = `[Ý KIẾN THỨ HAI – CHỈ ĐỌC] Không sửa file nào. Nêu khuyến nghị rõ ràng kèm các đánh đổi chính, ngắn gọn; chỉ ra điều bạn không chắc.`
+
+/** Mức mặc định khi không truyền `muc`: review lấy mức của lần sửa gần nhất (`lastEditMuc`), tra-cuu nhẹ, y-kien khó. */
+const DEFAULT_MUC: Record<Exclude<JobKind, 'lam'>, string> = { review: 'thuong', 'tra-cuu': 'nhe', 'y-kien': 'kho' }
+const MUC_LEVELS = new Set(['nhe', 'thuong', 'kho'])
 /** Số lần đã nhắc review cho lần sửa hiện tại (tránh lặp vô hạn). */
 let nudges = 0
 const MAX_NUDGES = 2
@@ -237,6 +258,90 @@ async function refreshAccounts($: Api, force = false): Promise<string> {
   } catch (err) {
     return String(err).slice(0, 200)
   }
+}
+
+// ---- Cập nhật plugin: so bản đang cài với bản trên GitHub ----
+
+const REMOTE_MANIFEST = 'https://raw.githubusercontent.com/Tuanh4198/conductor/main/.claude-plugin/plugin.json'
+const UPDATE_CHECK_MS = 6 * 3_600_000
+/** Khoá `$.store`: lần kiểm gần nhất (ms) và bản mới nhất đã biết. */
+const UPDATE_AT_KEY = 'updateCheckAt'
+const UPDATE_VER_KEY = 'latestVersion'
+
+/** Chỉ phần x.y.z đầu chuỗi; không khớp thì '' (coi như không biết, không có bản mới). */
+const semverOf = (s: string): string => /^\d+\.\d+\.\d+/.exec(s.trim())?.[0] ?? ''
+
+const versionOf = (text: string): string => {
+  try {
+    const v = (JSON.parse(text) as { version?: unknown }).version
+    return typeof v === 'string' ? semverOf(v) : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Đọc bản đang cài (plugin.json) và bản mới nhất trên GitHub, ghi vào atom. Hỏi mạng tối đa mỗi 6 giờ (trừ `force`),
+ * giữa hai lần dùng giá trị trong `$.store`. Không bao giờ throw: lỗi (offline, store hỏng…) thì giữ những gì đã biết.
+ */
+async function checkUpdate($: Api, force = false): Promise<void> {
+  try {
+    const cur = versionOf(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`))
+    if (cur) await update($, curVersion, () => cur)
+  } catch {
+    /* không đọc được bản đang cài: không có gì để so */
+  }
+  let latest = ''
+  try {
+    latest = semverOf(String((await $.store.get(UPDATE_VER_KEY)) ?? ''))
+    const now = await $.clock.now()
+    const at = Number(await $.store.get(UPDATE_AT_KEY)) || 0
+    if (force || !latest || !at || now < at || now - at >= UPDATE_CHECK_MS) {
+      const r = await $.http.fetch(REMOTE_MANIFEST, { timeoutMs: 15_000 })
+      const v = r.ok ? versionOf(r.text) : ''
+      if (v) {
+        latest = v
+        await $.store.set(UPDATE_VER_KEY, v)
+        await $.store.set(UPDATE_AT_KEY, now)
+      }
+    }
+  } catch {
+    /* offline hay bị chặn: dùng bản đã lưu (nếu có) */
+  }
+  if (latest) await update($, latestVersion, () => latest).catch(() => undefined)
+}
+
+/** Chạy hai lệnh cập nhật; hiện "đang cập nhật…" trên pane. Trả true khi cả hai thành công. Không throw. */
+async function runUpdate($: Api): Promise<boolean> {
+  if ((await read($, updatePhase)) !== '') return (await read($, updatePhase)) === 'done'
+  await update($, updatePhase, () => 'busy')
+  const latest = await read($, latestVersion)
+  try {
+    for (const argv of [
+      ['claude', 'plugin', 'marketplace', 'update', 'conductor'],
+      ['claude', 'plugin', 'update', 'conductor@conductor'],
+    ]) {
+      const r = await $.process.run(argv, { timeoutMs: 120_000 })
+      if (r.exitCode !== 0) {
+        const se = r.stderr.trim().replace(/\s+/g, ' ').slice(0, 120)
+        throw new Error(`${argv.slice(1, 4).join(' ')} thoát mã ${r.exitCode}${se ? `: ${se}` : ''}`)
+      }
+    }
+    await update($, updatePhase, () => 'done')
+    $.ui.toast(`Đã cập nhật lên ${latest} — Reload Window để áp dụng`)
+    return true
+  } catch (err) {
+    await update($, updatePhase, () => '')
+    $.ui.toast(`Cập nhật lỗi: ${String(err).replace(/^Error: /, '').slice(0, 140)}`)
+    return false
+  }
+}
+
+/** Đã review xong (subagent conductor:reviewer hoặc giao_viec loai='review' thành công): hết "chưa review", reset số lần nhắc. */
+async function markReviewed($: Api): Promise<void> {
+  nudges = 0
+  await update($, dirty, () => false)
+  await refreshStatus($)
 }
 
 async function refreshStatus($: Api, extra = '') {
@@ -540,7 +645,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     if (await isWorker($)) return next(e)
-    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | clear' })
+    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | clear | update' })
     await $.tool.register({
       name: TOOL,
       description: TOOL_DESCRIPTION,
@@ -548,12 +653,18 @@ export const register: Register = (on, options) => {
         type: 'object',
         properties: {
           viec: { type: 'string', description: 'Brief đầy đủ cho worker (mục tiêu, file, ràng buộc, cách kiểm tra); khi tiep_phien: chỉ dẫn làm tiếp.' },
-          muc: { type: 'string', enum: ['nhe', 'thuong', 'kho'], description: 'nhe=haiku, thuong=sonnet, kho=opus' },
-          cho_sua: { type: 'boolean', description: 'true: worker được sửa file (acceptEdits); false: chỉ đọc.' },
+          loai: {
+            type: 'string',
+            enum: ['lam', 'review', 'tra-cuu', 'y-kien'],
+            description:
+              "lam (mặc định): làm việc, cho_sua quyết định có sửa file. review: kiểm git diff, luôn chỉ đọc, mặc định cùng mức với lần sửa gần nhất. tra-cuu: tìm code / đọc tài liệu, chỉ đọc, mặc định nhe. y-kien: ý kiến thứ hai, chỉ đọc, mặc định kho.",
+          },
+          muc: { type: 'string', enum: ['nhe', 'thuong', 'kho'], description: 'nhe=haiku, thuong=sonnet, kho=opus. Bỏ trống: lam → thuong; review → mức lần sửa gần nhất (không có thì thuong); tra-cuu → nhe; y-kien → kho.' },
+          cho_sua: { type: 'boolean', description: "Chỉ với loai='lam': true cho worker sửa file (acceptEdits); mặc định false (chỉ đọc). Bị bỏ qua với review / tra-cuu / y-kien." },
           tai_khoan: { type: 'number', description: 'Số tài khoản cswap; bỏ trống để plugin tự chọn. Làm tiếp phiên cũ thì truyền đúng tài khoản cũ.' },
           tiep_phien: { type: 'string', description: 'session_id của lượt worker bị ngắt, để làm tiếp thay vì bắt đầu lại.' },
         },
-        required: ['viec', 'muc', 'cho_sua'],
+        required: ['viec'],
       },
       isDeferred: false,
     })
@@ -576,6 +687,7 @@ export const register: Register = (on, options) => {
     await syncJobs($, { cwd: e.cwd, notify: true })
     await refreshStatus($)
     void refreshAccounts($, true)
+    void checkUpdate($) // đã là phiên chính (worker thoát sớm ở đầu hook); mạng tối đa 6 giờ một lần
     if (CFG.openPanel) void $.ui.open({ id: PANE, title: 'Conductor' }).catch(() => undefined)
     // Mỗi session.start đăng ký lại: huỷ hẹn giờ cũ trước để không chồng.
     for (const h of timers.splice(0)) {
@@ -645,11 +757,15 @@ export const register: Register = (on, options) => {
         // Agent xong mà không có agent.report (vd bị từ chối): đóng nút theo lời gọi.
         const n = e.tool_use_id ? await nodeByToolUse($, e.tool_use_id).catch(() => undefined) : undefined
         if (n && n.state === 'run') await quiet(endNode($, n.id, failed ? 'err' : 'ok'))
-        if (!failed && /reviewer$/.test(String((e as { subagent_type?: unknown }).subagent_type ?? ''))) {
-          nudges = 0
-          await update($, dirty, () => false)
-          await refreshStatus($)
-        }
+        if (!failed && /reviewer$/.test(String((e as { subagent_type?: unknown }).subagent_type ?? ''))) await markReviewed($)
+      } else if (!failed) {
+        // giao_viec loai='review' xong thật: dòng đầu kết quả là "[conductor] review · … · xong · …". Nhận biết bằng chính dòng này
+        // (không dựa vào việc hook thấy trường `loai`), và đọc cả `text` lẫn `result` (kết quả có thể bọc thành đối tượng).
+        // Câu "Không giao được" / lỗi quota không có dòng này nên không xoá.
+        const r = res as { result?: unknown; text?: unknown }
+        // `text` (bản lõi dựng cho mô hình) có thể khác `result`: thử cả hai và dạng JSON của `result`.
+        const bodies = [r.text, r.result, JSON.stringify(r.result ?? '')].filter((x): x is string => typeof x === 'string')
+        if (bodies.some(b => /\[conductor\] review · [^\n]* · xong · /.test(b))) await markReviewed($)
       }
       return res
     }
@@ -679,6 +795,7 @@ export const register: Register = (on, options) => {
       max7d: CFG.max7d,
       onResume: j => void resumeJob($, j),
       onDismiss: id => void dismissJob($, id),
+      onUpdate: () => void runUpdate($),
     }),
   )
 
@@ -746,14 +863,13 @@ export const register: Register = (on, options) => {
     if (await isWorker($)) return next(e)
     if (e.stop_hook_active || !(await read($, enabled)) || !(await read($, dirty))) return next(e)
     return {
-      block: `[${P}] Có code đã sửa nhưng chưa review. Giao subagent conductor:reviewer kiểm diff trước khi kết thúc (hoặc người dùng gõ /conductor off).`,
+      block: `[${P}] Có code đã sửa nhưng chưa review. Giao ${TOOL} loai='review' kiểm diff trước khi kết thúc; không giao được thì hỏi người dùng (hoặc dùng subagent conductor:reviewer nếu họ đồng ý), hay người dùng gõ /conductor off.`,
     }
   })
 
   // Tool giao việc qua cswap.
   on('tool.run', { tool: TOOL_FULL }, async ($, e) => {
-    const input = e as unknown as { viec: string; muc: string; cho_sua: boolean; tai_khoan?: number; tiep_phien?: string }
-    const model = CFG.model[input.muc] ?? 'sonnet'
+    const input = e as unknown as { viec: string; loai?: string; muc?: string; cho_sua?: boolean; tai_khoan?: number; tiep_phien?: string }
     const text = (t: string) => ({ result: t })
 
     // Làm tiếp (tiep_phien): giữ chỗ việc cũ NGAY (trước cả lúc đọc quota) bằng một lần ghi có version, để hai lời gọi song song không cùng mở worker.
@@ -765,19 +881,40 @@ export const register: Register = (on, options) => {
       if (prior && claimed.at !== undefined) await releasePrior($, prior, claimed.at)
     }
 
+    // review / tra-cuu / y-kien luôn chỉ đọc (bỏ qua cho_sua); muc bỏ trống thì mặc định theo loai (review: mức lần sửa gần nhất).
+    // Làm tiếp mà không truyền loai thì giữ loai của việc cũ (làm tiếp một review vẫn chỉ đọc). Phải tính sau khi giữ chỗ.
+    const asKind = (v: unknown): JobKind | undefined => (v === 'review' || v === 'tra-cuu' || v === 'y-kien' || v === 'lam' ? v : undefined)
+    const loai: JobKind = asKind(input.loai) ?? asKind(prior?.loai) ?? 'lam'
+    const canEdit = loai === 'lam' && !!input.cho_sua
+    const muc =
+      input.muc && MUC_LEVELS.has(input.muc)
+        ? input.muc
+        : loai === 'lam'
+          ? 'thuong'
+          : loai === 'review'
+            ? (await read($, lastEditMuc)) || DEFAULT_MUC.review
+            : DEFAULT_MUC[loai]
+    const model = CFG.model[muc] ?? 'sonnet'
+    const prefix = loai === 'review' ? REVIEW_PREFIX : loai === 'tra-cuu' ? LOOKUP_PREFIX : loai === 'y-kien' ? OPINION_PREFIX : ''
+    // Làm tiếp phiên cũ thì phiên đó đã có lời dặn gốc: chỉ gửi chỉ dẫn làm tiếp.
+    const prompt = prefix && !input.tiep_phien ? `${prefix}\n\n${loai === 'review' ? 'Ghi chú của điều phối:\n' : ''}${input.viec}` : input.viec
+
     const err = await refreshAccounts($, true)
     if (err) {
       await release()
-      return text(`Không đọc được quota từ cswap: ${err}`)
+      return text(`Không giao được: không đọc được quota từ cswap (${err}). KHÔNG tự chuyển sang subagent: hỏi người dùng (lý do, thử lại sau, hoặc dùng subagent trên tài khoản điều phối) trừ khi họ đã đồng ý trong hội thoại này.`)
     }
     const { account, why } = pickAccount(await read($, accounts), input.tai_khoan, await readPrio($))
     if (!account) {
       await release()
-      return text(`Không giao được: ${why}. Tự làm bằng subagent, hạ mức, hoặc chờ quota.`)
+      return text(
+        `Không giao được: ${why}. KHÔNG tự chuyển sang subagent: hỏi người dùng một câu ngắn nêu lý do và các lựa chọn (chờ đặt lại lúc HH:mm giờ Việt Nam, dùng subagent trên tài khoản điều phối, hạ mức), trừ khi họ đã đồng ý dùng subagent trong hội thoại này.`,
+      )
     }
+    if (canEdit) await update($, lastEditMuc, () => muc) // mức mặc định của review kế tiếp
 
     const argv = ['cswap', 'run', String(account.number), '--', '-p', '--model', model, '--output-format', 'stream-json', '--verbose']
-    if (input.cho_sua) argv.push('--permission-mode', 'acceptEdits')
+    if (canEdit) argv.push('--permission-mode', 'acceptEdits')
     if (input.tiep_phien) argv.push('--resume', input.tiep_phien)
 
     const nodeId = `cli-${e.tool_use_id || ++stepSeq}`
@@ -800,6 +937,7 @@ export const register: Register = (on, options) => {
         model,
         account: account.number,
         toolUseId: e.tool_use_id,
+        ...(loai !== 'lam' ? { loai } : {}),
       }))
       const convId = String((await $.session.id().catch(() => '')) ?? '')
       const cwd = String((await $.session.cwd().catch(() => '')) ?? '')
@@ -813,16 +951,17 @@ export const register: Register = (on, options) => {
           cwd,
           title: prior?.title ?? input.viec.split(/\r?\n/)[0]?.slice(0, 80) ?? '',
           brief: prior?.brief ?? input.viec.slice(0, 600),
-          muc: input.muc,
+          muc,
           model,
           account: account.number,
-          choSua: !!input.cho_sua,
+          choSua: canEdit,
           state: 'run',
           startedAt: prior?.startedAt ?? startedAt,
           beatAt: startedAt,
           stepCount: jobSteps,
           lastSteps: jobRecent,
         }
+        if (loai !== 'lam') j.loai = loai
         if (account.email) j.email = account.email
         if (input.tiep_phien) j.workerSession = input.tiep_phien
         return j
@@ -832,7 +971,7 @@ export const register: Register = (on, options) => {
       await update($, running, n => n + 1)
       isCounted = true
       await refreshStatus($)
-      const w = await runWorker($, argv, input.viec, `${model}@${account.number}`, {
+      const w = await runWorker($, argv, prompt, `${model}@${account.number}`, {
         start: async (id, tool, label) => {
           await quiet(addStep($, nodeId, { id, tool, label, state: 'run' }))
           jobSteps++
@@ -867,7 +1006,8 @@ export const register: Register = (on, options) => {
       if (w.cost !== undefined) fin.cost = w.cost
       pendingFinal = fin
       isJobDone = await journal($, jobs => patchJobs(jobs, jobId, fin)) // chỉ true khi thật sự đã ghi; false thì `finally` ghi lại một lần
-      if (input.cho_sua) await update($, dirty, () => true)
+      if (canEdit) await update($, dirty, () => true)
+      else if (loai === 'review' && w.how === 'xong') await markReviewed($) // review thành công: hết "chưa review"
       const state = {
         xong: 'xong',
         treo: `bị ngắt vì không có hoạt động ${CFG.idleMs / 60_000} phút (treo)`,
@@ -875,7 +1015,7 @@ export const register: Register = (on, options) => {
         loi: `lỗi (exit ${w.code ?? '?'})`,
       }[w.how]
       const lines = [
-        `[${P}] ${model} · ${why} · ${state} · ${w.steps} bước${w.cost !== undefined ? ` · ước tính ${w.cost.toFixed(2)} USD` : ''}`,
+        `[${P}] ${loai !== 'lam' ? `${loai} · ` : ''}${model} · ${why} · ${state} · ${w.steps} bước${w.cost !== undefined ? ` · ước tính ${w.cost.toFixed(2)} USD` : ''}`,
         `session_id: ${w.sessionId ?? '(không có)'} · tai_khoan: ${account.number}`,
       ]
       if (w.how !== 'xong') {
@@ -938,6 +1078,12 @@ export const register: Register = (on, options) => {
         return m ? { main: { ...m, steps: [], stepCount: 0 } } : {}
       }, { lasts: 'transcript' })
       return { text: 'Đã xoá cây điều phối.' }
+    }
+    if (arg === 'update') {
+      await checkUpdate($, true)
+      const [cur, latest] = [await read($, curVersion), await read($, latestVersion)]
+      if (!isNewer(latest, cur)) return { text: `Đang dùng bản ${cur || '?'}${latest ? `, bản mới nhất ${latest}` : ' (không kiểm được bản mới nhất)'}: không có bản mới.` }
+      return { text: (await runUpdate($)) ? `Đã cập nhật lên ${latest}. Reload Window để áp dụng.` : 'Cập nhật không thành công (xem thông báo lỗi).' }
     }
     if (arg === 'on' || arg === 'off') {
       await update($, enabled, () => arg === 'on')

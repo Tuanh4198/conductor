@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Review độc lập phần code vừa sửa (git diff), tìm lỗi đúng/sai và vi phạm quy tắc repo. Không sửa file. Bắt buộc chạy trước khi phiên điều phối kết thúc nếu có code bị sửa.
+description: Review độc lập phần code vừa sửa (git diff), tìm lỗi đúng/sai và vi phạm quy tắc repo. Không sửa file. Dự phòng: ưu tiên giao_viec loai='review'; chỉ dùng agent này khi giao_viec không giao được và người dùng đồng ý.
 model: opus
 disallowedTools: Edit, Write, NotebookEdit
 color: red

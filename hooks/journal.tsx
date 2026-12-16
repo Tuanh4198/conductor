@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import type { ConductorJob, JobState } from '../types'
+import type { ConductorJob, JobKind, JobState } from '../types'
 
 /** Khoá `$.store` giữ nhật ký việc đã giao (bền qua các phiên, dùng chung giữa các phiên). */
 export const JOBS_KEY = 'jobs'
@@ -14,6 +14,9 @@ export const BEAT_MS = 30_000
 export const THROTTLE_MS = 15_000
 
 const STATES = new Set<string>(['run', 'ok', 'err', 'hang', 'gian-doan', 'bo-qua'])
+
+/** Nhãn ngắn của loại việc khác 'lam' (thẻ trong pane, nhật ký). */
+export const KIND_LABEL: Record<Exclude<JobKind, 'lam'>, string> = { review: 'review', 'tra-cuu': 'tra cứu', 'y-kien': 'ý kiến' }
 
 export const STATE_TEXT: Record<JobState, string> = {
   run: 'đang chạy',
@@ -133,7 +136,7 @@ export const jobEnd = (j: ConductorJob) => j.endedAt ?? j.beatAt
  */
 export function resumeText(j: ConductorJob): string {
   if (j.workerSession) {
-    return `[conductor] Làm tiếp việc bị gián đoạn: gọi giao_viec với tiep_phien=${j.workerSession}, tai_khoan=${j.account}, muc=${j.muc}, cho_sua=${j.choSua}, viec='Làm tiếp việc đang dở. Kiểm tra trạng thái file hiện tại trước khi làm.'. Việc gốc: ${j.title}`
+    return `[conductor] Làm tiếp việc bị gián đoạn: gọi giao_viec với tiep_phien=${j.workerSession}, tai_khoan=${j.account}, muc=${j.muc}, cho_sua=${j.choSua}${j.loai ? `, loai=${j.loai}` : ''}, viec='Làm tiếp việc đang dở. Kiểm tra trạng thái file hiện tại trước khi làm.'. Việc gốc: ${j.title}`
   }
   return `[conductor] Việc giao trước đó bị gián đoạn trước khi có session_id để làm tiếp. Hãy giao lại từ đầu bằng giao_viec với muc=${j.muc}, cho_sua=${j.choSua}, sau khi kiểm tra trạng thái file hiện tại (việc cũ có thể đã làm dở). Việc gốc: ${j.title}. Brief gốc: ${j.brief}`
 }
@@ -147,7 +150,7 @@ export function jobsReport(jobs: ConductorJob[], now: number, scope: string): st
     lines.push(
       '',
       `- [${STATE_TEXT[j.state]}] ${j.title}`,
-      `  ${j.model} · ${who} · session_id: ${j.workerSession ?? '(chưa có)'} · ${j.stepCount} bước · ${fmtAgo(now - jobEnd(j))}${j.state === 'run' ? ' (nhịp cuối)' : ''}`,
+      `  ${j.loai ? `${KIND_LABEL[j.loai as Exclude<JobKind, 'lam'>] ?? j.loai} · ` : ''}${j.model} · ${who} · session_id: ${j.workerSession ?? '(chưa có)'} · ${j.stepCount} bước · ${fmtAgo(now - jobEnd(j))}${j.state === 'run' ? ' (nhịp cuối)' : ''}`,
     )
     if (j.changed?.length) lines.push(`  file đã đổi: ${j.changed.join(', ')}`)
     if (j.result) lines.push(`  kết quả: ${j.result.replace(/\s+/g, ' ')}`)
@@ -155,7 +158,7 @@ export function jobsReport(jobs: ConductorJob[], now: number, scope: string): st
     if (j.state === 'gian-doan') {
       lines.push(
         j.workerSession
-          ? `  làm tiếp: giao_viec với tiep_phien="${j.workerSession}", tai_khoan=${j.account}, muc=${j.muc}, cho_sua=${j.choSua}`
+          ? `  làm tiếp: giao_viec với tiep_phien="${j.workerSession}", tai_khoan=${j.account}, muc=${j.muc}, cho_sua=${j.choSua}${j.loai ? `, loai=${j.loai}` : ''}`
           : '  chưa có session_id: rà file dở rồi giao lại từ đầu với brief gốc.',
       )
     }

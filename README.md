@@ -12,7 +12,7 @@ Việc có thể giao cho các tài khoản Claude khác (quản lý bằng `csw
 | Ẩn Edit/Write ở phiên chính | Buộc giao việc sửa code; Bash ghi/sửa file ở phiên chính cũng bị từ chối |
 | Tool `giao_viec` | Mặc định cho mọi việc làm thật: chọn model theo mức và tài khoản cswap còn nhiều quota nhất, chạy `cswap run N -- -p …` |
 | Theo dõi worker | Chỉ ngắt khi im lặng quá lâu (treo) hoặc vượt trần; bị ngắt thì trả `session_id` + file đã đổi để làm tiếp (`tiep_phien`) |
-| Nhắc review | Hết lượt mà còn code chưa qua `conductor:reviewer` thì tự gửi lượt nhắc (tối đa 2 lần) |
+| Nhắc review | Hết lượt mà còn code chưa review (`giao_viec` `loai='review'`, hoặc `conductor:reviewer` khi không giao được) thì tự gửi lượt nhắc (tối đa 2 lần) |
 | Pane cây điều phối | Cây ngang trái → phải: phiên điều phối → worker CLI / subagent → subagent con; mỗi thẻ có model, tài khoản, trạng thái, thời gian, chi phí ước tính và các bước (thu gọn / mở được) |
 | Mở lại / reload | Cây giữ theo hội thoại, nhật ký việc đã giao trong `$.store`, nút ▶ làm tiếp, tool `viec_da_giao` (xem mục "Mở lại / reload") |
 | Lệnh `/conductor panel \| status \| on \| off \| clear` | Mở pane, xem quota, bật/tắt, xoá cây |
@@ -28,7 +28,7 @@ b@example.com  · thường
   5h còn 10% · 7d còn 80%  ↻04:30           (vàng: quá ngưỡng)
 TK4  ⊘ không dùng                           (không có email thì hiện TK{số})
   cần đăng nhập lại                         (đỏ)
-╭ ● Điều phối · opus ──╮──┬─▶ ╭ ✓ conductor:search · haiku ╮
+╭ ● Điều phối · opus ──╮──┬─▶ ╭ ✓ CLI tra cứu · haiku ─────╮
 │ ▾ 3 bước · 4'10      │  │   │ Tìm nơi gọi om-order        │
 ╰──────────────────────╯  │   ╰─────────────────────────────╯
                           ├─▶ ╭ ● CLI · sonnet ─────────────╮──▶ ╭ ● conductor:search · haiku ╮
@@ -38,10 +38,36 @@ TK4  ⊘ không dùng                           (không có email thì hiện TK
                           │   │ ✓ Edit handler/om_order.go  │
                           │   │ ● Bash go test ./...        │
                           │   ╰─────────────────────────────╯
-                          └─▶ ╭ ○ conductor:reviewer · opus ╮ …
+                          └─▶ ╭ ○ CLI review · sonnet ──────╮ …
 ```
 
-Thẻ CLI hiện email tài khoản ở dòng mờ; tiêu đề chỉ có `@TK{số}` khi tài khoản không có email.
+Đường nối dọc chạy liền từ thẻ con đầu đến thẻ con cuối (mỗi thẻ rẽ ra bằng `▶`). Box của API plugin không có viền từng cạnh, nên đường dọc là các dòng chữ cao đúng bằng cây con của từng thẻ (tính từ số bước đang hiện); thẻ bị bọc dòng bất thường thì đường có thể lệch một dòng.
+
+Thẻ CLI hiện email tài khoản ở dòng mờ; tiêu đề chỉ có `@TK{số}` khi tài khoản không có email. Việc `review` / `tra-cuu` / `y-kien` có nhãn riêng: `CLI review · sonnet`.
+
+Mọi thẻ **thu gọn mặc định** (chỉ thấy tiêu đề và dòng `▸ n bước`); bấm `▸` / `▾` để mở từng thẻ. Hai nút nhỏ ở hàng `CONDUCTOR`: **▾ Mở hết** và **▸ Thu hết**. Trạng thái các thẻ đang mở lưu trong atom `expanded` (`lasts: "transcript"`).
+
+## Cập nhật plugin
+
+- Lúc `session.start` (phiên chính, không phải worker) plugin đọc bản đang cài (`.claude-plugin/plugin.json`) và hỏi bản mới nhất ở `raw.githubusercontent.com/Tuanh4198/conductor/main/.claude-plugin/plugin.json`; hỏi mạng tối đa **6 giờ một lần** (`$.store` khoá `updateCheckAt`, `latestVersion`).
+- Có bản mới hơn (so semver) thì hàng `CONDUCTOR` hiện **⬆ Cập nhật bản x.y.z**; không có thì chỉ hiện mờ `· bản x.y.z`.
+- Bấm nút (hoặc gõ `/conductor update`) chạy `claude plugin marketplace update conductor` rồi `claude plugin update conductor@conductor` (mỗi lệnh tối đa 120 giây), hiện "đang cập nhật…". Xong: toast "Đã cập nhật lên x.y.z — Reload Window để áp dụng" và nút đổi thành `↻ Reload để áp dụng`; lỗi: toast lỗi ngắn, nút còn để thử lại.
+
+## Tiết kiệm token tài khoản điều phối
+
+Từ 0.6.0, review / tra cứu / ý kiến thứ hai cũng chạy bằng worker CLI trên các tài khoản cswap khác (qua `giao_viec`), thay vì subagent chạy ngay trong phiên điều phối. `giao_viec` có tham số `loai`:
+
+| `loai` | Dùng cho | Quyền | `muc` mặc định | Subagent thay thế (chỉ khi không giao được) |
+|---|---|---|---|---|
+| `lam` (mặc định) | Sửa code, việc hàng loạt, phân tích dài | Sửa được khi `cho_sua=true` | `thuong` | `conductor:coder` / `conductor:batch` |
+| `review` | Kiểm `git diff` + `git diff --cached` + file mới; trả danh sách theo mức, `file:dòng` hoặc "Không thấy lỗi" | Luôn chỉ đọc (bỏ qua `cho_sua`) | Mức của lần `lam` có `cho_sua=true` gần nhất trong phiên, không có thì `thuong` | `conductor:reviewer` |
+| `tra-cuu` | Tìm code, đọc tài liệu, khảo sát repo | Luôn chỉ đọc | `nhe` | `conductor:search` (chỉ cho tra cứu rất nhỏ, 1–2 lệnh grep / đọc) |
+| `y-kien` | Ý kiến thứ hai cho quyết định khó / kiến trúc | Luôn chỉ đọc | `kho` | `conductor:advisor` |
+
+- `muc` và `cho_sua` không còn bắt buộc (chỉ `viec`). `review` thành công (worker báo "xong") thì xoá "chưa review" và reset lượt nhắc, như khi `conductor:reviewer` chạy xong.
+- Brief của `review` / `tra-cuu` / `y-kien` được tự gắn lời dặn chỉ đọc ở đầu; làm tiếp phiên cũ (`tiep_phien`) thì không gắn lại.
+- **Khi không giao được** (mọi tài khoản quá ngưỡng, đặt "không dùng", cswap lỗi): điều phối phải **hỏi người dùng** bằng một câu ngắn nêu lý do và lựa chọn (chờ đặt lại lúc HH:mm, dùng subagent trên tài khoản điều phối, hạ mức), không lặng lẽ chuyển sang subagent. Ngoại lệ: người dùng đã đồng ý dùng subagent trong hội thoại đó.
+- Điều phối giữ phiên của mình gọn: không tự đọc file dài, không dán nguyên báo cáo dài; giao đi rồi chỉ tóm tắt.
 
 ## Mở lại / reload
 
@@ -49,7 +75,7 @@ Thẻ CLI hiện email tài khoản ở dòng mờ; tiêu đề chỉ có `@TK{s
 
 | Việc | Cách giữ |
 |---|---|
-| Cây trong pane | Atom `tree` / `collapsed` ghi với `lasts: "transcript"`: mở lại hội thoại (resume / fork) thì cây trở lại trước `session.start`; `/clear` thì bắt đầu trống. Nút còn "đang chạy" mà không có tiến trình nào thì đổi thành ⚠ (bị ngắt). Mỗi giá trị tối đa 100.000 ký tự nên cây giữ 30 nút × 12 bước gần nhất |
+| Cây trong pane | Atom `tree` / `expanded` ghi với `lasts: "transcript"`: mở lại hội thoại (resume / fork) thì cây trở lại trước `session.start`; `/clear` thì bắt đầu trống. Nút còn "đang chạy" mà không có tiến trình nào thì đổi thành ⚠ (bị ngắt). Mỗi giá trị tối đa 100.000 ký tự nên cây giữ 30 nút × 12 bước gần nhất |
 | Nhật ký việc đã giao | `$.store` khoá `jobs`, dùng chung giữa các phiên: ≤ 60 việc mới nhất, bỏ việc quá 30 ngày. Mỗi việc có brief (600 ký tự đầu), model, tài khoản, `session_id` của worker, số bước, vài bước cuối, kết quả, file đã đổi |
 | Khi ghi | Lúc bắt đầu; **ngay khi worker báo `session_id`** (dòng `system/init`, trước khi xong, để còn `tiep_phien`); tiến độ cách nhau ≥ 15 giây; lần cuối khi xong. Nhịp 30 giây làm mới `beatAt` của việc đang chạy |
 | Phát hiện gián đoạn | `session.start`: việc `run` có `beatAt` cũ hơn 90 giây → `gian-doan` (việc phiên khác còn nhịp thì không đụng). `session.end` (đóng, reload, `/clear`): đánh dấu ngay các việc đang chạy ở đây |
@@ -76,7 +102,7 @@ Tool `viec_da_giao` (`chi_gian_doan?`, `tat_ca_thu_muc?`) cho điều phối đ�
 1. Loại tài khoản không dùng được (chưa đăng nhập, thiếu số liệu), tài khoản đặt **không dùng**, và tài khoản đã quá ngưỡng `max5h` / `max7d`.
 2. Xếp theo nhóm: **ưu tiên** trước, **thường** sau.
 3. Trong nhóm, chọn tài khoản **ít dùng nhất**: điểm = max(% 5 giờ, % 7 ngày). Tài khoản đang đăng nhập bị cộng `activePenalty` (mặc định 15) để dành quota cho phiên chính.
-4. Không còn tài khoản nào → `giao_viec` báo "Không giao được" kèm lý do (quá ngưỡng, hoặc đều đặt không dùng).
+4. Không còn tài khoản nào → `giao_viec` báo "Không giao được" kèm lý do (quá ngưỡng, hoặc đều đặt không dùng) và dặn điều phối hỏi người dùng (xem mục "Tiết kiệm token tài khoản điều phối").
 5. Chỉ định `tai_khoan` thì dùng đúng tài khoản đó, bỏ qua mức ưu tiên (vẫn phải dùng được).
 
 Đặt mức ưu tiên: bấm nút cuối dòng 1 của từng tài khoản trong pane, mỗi lần bấm đổi vòng **· thường → ★ ưu tiên → ⊘ không dùng → · thường**. Mức lưu bằng `$.store` của plugin, giữ qua các phiên. Kết quả `giao_viec` ghi lý do chọn, ví dụ `tài khoản 2 (a@example.com): ưu tiên · 5 giờ 45%, 7 ngày 23%`.
@@ -85,10 +111,10 @@ Worker (`agents/`):
 
 | Agent | Model | Quyền |
 |---|---|---|
-| `conductor:coder` | sonnet | Đủ (dự phòng khi `giao_viec` không giao được) |
-| `conductor:reviewer` | opus | Chỉ đọc |
-| `conductor:advisor` | opus | Chỉ đọc |
-| `conductor:search` | haiku | Chỉ đọc |
+| `conductor:coder` | sonnet | Đủ (dự phòng khi `giao_viec` không giao được và người dùng đồng ý) |
+| `conductor:reviewer` | opus | Chỉ đọc (dự phòng cho `loai='review'`) |
+| `conductor:advisor` | opus | Chỉ đọc (dự phòng cho `loai='y-kien'`) |
+| `conductor:search` | haiku | Chỉ đọc (tra cứu rất nhỏ, hoặc dự phòng cho `loai='tra-cuu'`) |
 | `conductor:batch` | haiku | Đủ (dự phòng) |
 
 ## Gắn agent: tự phát hiện, cấu hình chỉ để chỉnh

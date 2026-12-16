@@ -6,6 +6,9 @@ export type ConductorStep = {
   state: 'run' | 'ok' | 'err'
 }
 
+/** Loại việc của `giao_viec`: lam (mặc định, có thể sửa file), review / tra-cuu / y-kien (luôn chỉ đọc). */
+export type JobKind = 'lam' | 'review' | 'tra-cuu' | 'y-kien'
+
 /** Một nút của cây điều phối: phiên chính, subagent, hoặc worker CLI qua cswap. */
 export type ConductorNode = {
   id: string
@@ -20,6 +23,8 @@ export type ConductorNode = {
   agentType?: string
   /** Lời gọi Agent / giao_viec sinh ra nút này. */
   toolUseId?: string
+  /** Loại việc của worker CLI; chỉ ghi khi khác 'lam'. */
+  loai?: JobKind
   state: 'run' | 'ok' | 'err' | 'hang'
   startedAt: number
   endedAt?: number
@@ -82,6 +87,8 @@ export type ConductorJob = {
   /** 600 ký tự đầu của brief (`viec`). */
   brief: string
   muc: string
+  /** Loại việc; chỉ ghi khi khác 'lam'. */
+  loai?: JobKind
   model: string
   /** Số tài khoản cswap. */
   account: number
@@ -113,12 +120,20 @@ declare module 'claude-code' {
       enabled: boolean
       /** Có code đã sửa mà reviewer chưa kiểm. */
       dirty: boolean
+      /** Mức (muc) của lần giao_viec 'lam' có cho_sua gần nhất: mặc định mức của review. Rỗng = chưa có. */
+      lastEditMuc: string
       /** Số việc đang giao qua cswap. */
       running: number
       /** Cây điều phối, theo id nút. */
       tree: Shaped<Record<string, ConductorNode>>
-      /** Các nút đang thu gọn. */
-      collapsed: Shaped<string[]>
+      /** Các thẻ đang mở (mặc định rỗng: mọi thẻ thu gọn). */
+      expanded: Shaped<string[]>
+      /** Phiên bản plugin đang cài (từ plugin.json); rỗng = chưa đọc. */
+      curVersion: string
+      /** Phiên bản mới nhất trên GitHub; rỗng = chưa biết. */
+      latestVersion: string
+      /** Cập nhật plugin: '' rảnh, 'busy' đang chạy, 'done' xong (cần Reload Window). */
+      updatePhase: string
       /** Quota các tài khoản cswap, lần đọc thành công gần nhất. */
       accounts: Shaped<QuotaAccount[]>
       /** Lần đọc quota thành công gần nhất (ms, `$.clock.now()`); 0 = chưa đọc. */

@@ -3,6 +3,8 @@ import type { On } from 'claude-code'
 
 const TOOL = 'mcp__conductor__giao_viec'
 let lastEnv: Record<string, string>[] = []
+/** Brief (stdin) mà mỗi worker nhận, theo thứ tự spawn của fakeCswap gần nhất. */
+let lastInputs: string[] = []
 /** Nội dung `$.store` đặt sẵn cho test kế tiếp (fakeCswap / countingCswap dựng store từ đây rồi xoá). */
 let presetStore: Record<string, unknown> = {}
 const takeStore = () => {
@@ -26,6 +28,8 @@ function fakeCswap(on: On, list: string, lines: string[] | 'hang') {
   const spawned: string[][] = []
   const spawnedEnv: Record<string, string>[] = []
   lastEnv = spawnedEnv
+  const spawnedInput: string[] = []
+  lastInputs = spawnedInput
   mock.store(on, takeStore())
   on('ui.status', () => ({ value: undefined }))
   on('process.run', async (_$, e) => {
@@ -35,6 +39,7 @@ function fakeCswap(on: On, list: string, lines: string[] | 'hang') {
   on('process.spawn', async function* (_$, e) {
     spawned.push([...e.argv])
     spawnedEnv.push({ ...(e.env ?? {}) })
+    spawnedInput.push(String((e as { input?: unknown }).input ?? ''))
     if (lines === 'hang') {
       yield { stream: 'stdout' as const, text: '{"type":"system","subtype":"init","session_id":"s-hang"}\n' }
       await new Promise(() => undefined) // treo, không bao giờ ra thêm
@@ -266,9 +271,12 @@ test('cây: subagent dưới phiên chính, subagent cháu dưới subagent, bư
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'collapse-all' }) // trạng thái mở / đóng giữ giữa hai lần mount: về mặc định trước khi kiểm
     expect((await ui.find({ type: 'Text', text: /Điều phối · claude-opus-5-5/ }))).toBeDefined()
     expect((await ui.find({ type: 'Text', text: /conductor:coder · claude-sonnet-5-5/ }))).toBeDefined()
     expect((await ui.find({ type: 'Text', text: /✓ conductor:search · claude-haiku-5-5/ }))).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Read handler\/om_order\.go/ })).toBeUndefined() // mặc định thu gọn
+    await ui.press({ key: 'expand-all' })
     expect((await ui.find({ type: 'Text', text: /Read handler\/om_order\.go/ }))).toBeDefined()
     expect((await ui.find({ type: 'Text', text: /Grep OmOrder/ }))).toBeDefined()
     await ui.unmount()
@@ -280,11 +288,36 @@ test('pane: bấm thẻ để thu gọn / mở các bước', async ($, on) => {
   await spawn($, 'Sua API', 'conductor:coder')
   await $.tool.call({ tool: 'Read', file_path: 'a/b.go', agentId: 'ag-Sua API', tool_use_id: 'r1' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeUndefined() // mặc định thu gọn
+  expect(await ui.find({ type: 'Text', text: /^▸ 1 bước/ })).toBeDefined()
+  await ui.press({ key: 'toggle-ag-Sua API' })
   expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^▾ 1 bước/ })).toBeDefined()
   await ui.press({ key: 'toggle-ag-Sua API' })
   expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeUndefined()
-  await ui.press({ key: 'toggle-ag-Sua API' })
+  await ui.unmount()
+})
+
+test('pane: Mở hết mở mọi thẻ, Thu hết đóng lại; bấm từng thẻ vẫn mở riêng được', async ($, on) => {
+  treeBase(on)
+  await spawn($, 'Sua API', 'conductor:coder')
+  await spawn($, 'Tim noi goi', 'conductor:search')
+  await $.tool.call({ tool: 'Read', file_path: 'a/b.go', agentId: 'ag-Sua API', tool_use_id: 'r1' } as never)
+  await $.tool.call({ tool: 'Grep', pattern: 'OmOrder', agentId: 'ag-Tim noi goi', tool_use_id: 'g1' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'expand-all' }))?.type).toBe('Button')
+  expect((await ui.find({ key: 'collapse-all' }))?.type).toBe('Button')
+  expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Grep OmOrder/ })).toBeUndefined()
+  await ui.press({ key: 'expand-all' })
   expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Grep OmOrder/ })).toBeDefined()
+  await ui.press({ key: 'collapse-all' })
+  expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Grep OmOrder/ })).toBeUndefined()
+  await ui.press({ key: 'toggle-ag-Tim noi goi' })
+  expect(await ui.find({ type: 'Text', text: /Grep OmOrder/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Read a\/b\.go/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -302,6 +335,8 @@ test('cây: giao_viec tạo nút CLI có model, tài khoản và từng bước 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /✓ CLI · sonnet@TK3/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Sửa trang chủ$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /✓ Edit app\/page\.tsx/ })).toBeUndefined() // mặc định thu gọn
+  await ui.press({ key: 'expand-all' })
   expect(await ui.find({ type: 'Text', text: /✓ Edit app\/page\.tsx/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /✗ Bash npm test/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /0\.05 USD/ })).toBeDefined()
@@ -1012,4 +1047,324 @@ test('worker lỗi (spawn chạy rồi thoát mã 1): việc là lỗi, viec_da_
   expect(items.length).toBe(1)
   expect(items[0]?.state).toBe('lỗi')
   expect(items[0]?.session).toBe('s-err')
+})
+
+// ---- Cây ngang: đường nối liền ----
+
+test('cây: một thẻ con nối ────▶; nhiều thẻ con có đường dọc liền (┬ đầu, ├ giữa, └ cuối), cả terminal lẫn desktop', async ($, on) => {
+  treeBase(on)
+  await spawn($, 'A', 'conductor:coder')
+  await $.tool.call({ tool: 'Read', file_path: 'a/1.go', agentId: 'ag-A', tool_use_id: 'r1' } as never)
+  await $.tool.call({ tool: 'Read', file_path: 'a/2.go', agentId: 'ag-A', tool_use_id: 'r2' } as never)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.findAll({ type: 'Text', text: /^────▶/ })).length).toBe(1)
+    expect((await ui.findAll({ type: 'Text', text: /^ {2}│/ })).length).toBe(0)
+    await ui.unmount()
+  }
+  await spawn($, 'B', 'conductor:search')
+  await spawn($, 'C', 'conductor:search')
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.findAll({ type: 'Text', text: /^──┬─▶/ })).length).toBe(1)
+    expect((await ui.findAll({ type: 'Text', text: /^ {2}├─▶/ })).length).toBe(1)
+    expect((await ui.findAll({ type: 'Text', text: /^ {2}└─▶/ })).length).toBe(1)
+    expect((await ui.findAll({ type: 'Text', text: /^────▶/ })).length).toBe(0)
+    // Thẻ A cao (có bước) nên đường dọc phải kéo dài suốt chiều cao của nó, không đứt giữa các thẻ.
+    expect((await ui.findAll({ type: 'Text', text: /^ {2}│/ })).length).toBeGreaterThanOrEqual(5)
+    await ui.unmount()
+  }
+})
+
+// ---- loai: review / tra-cuu / y-kien chạy trên tài khoản CLI ----
+
+const OKLINE = (r: string) => `{"type":"result","result":"${r}","session_id":"s"}`
+
+test('giao_viec loai=review: luôn chỉ đọc (kể cả cho_sua=true), brief có lời dặn review, muc mặc định = mức lần sửa gần nhất, thẻ ghi "CLI review"', async ($, on) => {
+  treeBase(on, false)
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
+  await $.tool.run({ tool: TOOL, viec: 'Sửa API', muc: 'kho', cho_sua: true, tool_use_id: 'tu-w' } as never)
+  const t = textOf(await $.tool.run({ tool: TOOL, loai: 'review', viec: 'Vừa sửa API om-order', cho_sua: true, tool_use_id: 'tu-r' } as never))
+  const argv = spawned[1] ?? []
+  expect(argv.slice(5, 7)).toEqual(['--model', 'opus']) // theo mức 'kho' của lần sửa trước
+  expect(argv).not.toContain('acceptEdits')
+  expect(spawned[0]).toContain('acceptEdits') // lần 'lam' vẫn sửa được
+  expect(lastInputs[1]).toContain('[REVIEW')
+  expect(lastInputs[1]).toContain('git diff --cached')
+  expect(lastInputs[1]).toContain('Không thấy lỗi')
+  expect(lastInputs[1]).toContain('Vừa sửa API om-order')
+  expect(lastInputs[0]).toBe('Sửa API') // việc 'lam' không bị gắn lời dặn
+  expect(t).toContain('review · opus')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^✓ CLI review · opus@TK3/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^✓ CLI · opus@TK3/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('giao_viec loai=review chưa có lần sửa nào: mặc định sonnet; muc truyền vào thì theo muc', async ($, on) => {
+  treeBase(on, false)
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
+  await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm', muc: 'nhe' } as never)
+  expect(spawned[0]?.slice(5, 7)).toEqual(['--model', 'sonnet'])
+  expect(spawned[1]?.slice(5, 7)).toEqual(['--model', 'haiku'])
+})
+
+test('giao_viec loai=tra-cuu mặc định haiku, y-kien mặc định opus, cả hai chỉ đọc; không truyền muc / cho_sua vẫn hợp lệ', async ($, on) => {
+  treeBase(on, false)
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
+  await $.tool.run({ tool: TOOL, loai: 'tra-cuu', viec: 'Tìm nơi gọi OmOrder', cho_sua: true } as never)
+  await $.tool.run({ tool: TOOL, loai: 'y-kien', viec: 'Nên chọn A hay B?' } as never)
+  expect(spawned[0]?.slice(5, 7)).toEqual(['--model', 'haiku'])
+  expect(spawned[1]?.slice(5, 7)).toEqual(['--model', 'opus'])
+  expect(spawned[0]).not.toContain('acceptEdits')
+  expect(spawned[1]).not.toContain('acceptEdits')
+  expect(lastInputs[0]).toContain('Tìm nơi gọi OmOrder')
+  expect(lastInputs[0]).toContain('CHỈ ĐỌC')
+  // loai='lam' không truyền muc: thuong (sonnet), chỉ đọc khi không cho_sua.
+  await $.tool.run({ tool: TOOL, viec: 'x' } as never)
+  expect(spawned[2]?.slice(5, 7)).toEqual(['--model', 'sonnet'])
+  expect(spawned[2]).not.toContain('acceptEdits')
+})
+
+test('review thành công xoá "chưa review" (cho kết thúc, không nhắc); chưa review thì Stop nhắc giao review', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain("loai='review'")
+  await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
+})
+
+test('review không giao được (mọi tài khoản quá ngưỡng): vẫn chưa review, kết quả dặn hỏi người dùng', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), [])
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  const t = textOf(await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never))
+  expect(t).toContain('Không giao được')
+  expect(t).toContain('hỏi người dùng')
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
+})
+
+// $.tool.call của giao_viec đi vào tool.run của chính plugin (stand-in `tool.call` chỉ đỡ các tool dựng sẵn như Edit),
+// nên hai nhánh dưới đây dùng fakeCswap thật: kết quả là dòng "[conductor] review · … · xong" hoặc "Không giao được".
+test('tool.call giao_viec loai=review thành công (qua tool.run): xoá chưa review', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  on('tool.call', () => ({ result: {} as never }))
+  on('classic.Stop', () => ({}))
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
+})
+
+test('tool.call giao_viec loai=review không giao được (mọi tài khoản quá ngưỡng): vẫn chưa review', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  on('tool.call', () => ({ result: {} as never }))
+  on('classic.Stop', () => ({}))
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), [])
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  expect(spawned.length).toBe(0)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
+})
+
+// ---- Cập nhật plugin ----
+
+/** Phiên có kiểm bản: plugin.json đang cài là `local`, bản trên GitHub là `remote` (rỗng = tải lỗi 404). */
+function updateSetup(on: On, local: string, remote: string) {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  mock.store(on, takeStore())
+  const seen = { cmds: [] as string[][], fetches: 0, toasts: [] as string[], failClaude: false }
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', (_$, e) => (seen.toasts.push(e.text), { value: undefined }))
+  on('fs.read', () => ({ value: JSON.stringify({ name: 'conductor', version: local }) }) as never)
+  on('http.fetch', () => {
+    seen.fetches++
+    return { value: remote ? { status: 200, ok: true, headers: {}, text: JSON.stringify({ version: remote }) } : { status: 404, ok: false, headers: {}, text: 'Not Found' } } as never
+  })
+  on('process.run', async (_$, e) => {
+    seen.cmds.push([...e.argv])
+    if (e.argv[0] === 'cswap') return { value: { exitCode: 0, stdout: ACCOUNTS({ h5: 10, d7: 10 }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: seen.failClaude ? 1 : 0, stdout: '', stderr: seen.failClaude ? 'mạng lỗi' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  stubSession(on)
+  stubConv(on)
+  return { clock, seen }
+}
+
+test('nút cập nhật chỉ hiện khi bản trên GitHub mới hơn bản đang cài', async ($, on) => {
+  const { clock } = updateSetup(on, '0.6.0', '0.7.0')
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'update' }))?.type).toBe('Button')
+  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /bản 0\.6\.0/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('không hiện nút cập nhật khi bản bằng nhau hoặc tải bản mới nhất lỗi (404)', async ($, on) => {
+  const { clock } = updateSetup(on, '0.6.0', '0.6.0')
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'update' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('tải bản mới nhất lỗi (404): không nút, không lỗi', async ($, on) => {
+  const { clock } = updateSetup(on, '0.6.0', '')
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'update' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('bản trên GitHub cũ hơn: không có nút', async ($, on) => {
+  const { clock } = updateSetup(on, '0.7.0', '0.6.9')
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'update' })).toBeUndefined()
+  await ui.unmount()
+})
+
+// Không `advance` qua 6 giờ (hẹn giờ 5 s / 30 s / 60 s sẽ bắn hàng nghìn lần): đặt sẵn mốc kiểm trong store.
+test('kiểm cách đây 1 giờ: không hỏi GitHub, dùng bản đã lưu để hiện nút', async ($, on) => {
+  presetStore = { updateCheckAt: T0 - 3_600_000, latestVersion: '0.7.0' }
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.9.0')
+  await startSession($)
+  await clock.settle()
+  expect(seen.fetches).toBe(0)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0/ })).toBeDefined() // bản đã lưu, không phải 0.9.0
+  await ui.unmount()
+})
+
+test('kiểm cách đây 7 giờ: hỏi lại GitHub một lần và dùng bản mới', async ($, on) => {
+  presetStore = { updateCheckAt: T0 - 7 * 3_600_000, latestVersion: '0.6.5' }
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
+  await startSession($)
+  await clock.settle()
+  expect(seen.fetches).toBe(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('bấm ⬆ Cập nhật chạy đúng hai lệnh claude plugin, toast nhắc Reload, nút đổi thành "↻ Reload để áp dụng"', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'update' })
+  await clock.settle()
+  const claude = seen.cmds.filter(c => c[0] === 'claude')
+  expect(claude).toEqual([
+    ['claude', 'plugin', 'marketplace', 'update', 'conductor'],
+    ['claude', 'plugin', 'update', 'conductor@conductor'],
+  ])
+  expect(seen.toasts.some(t => t.includes('Đã cập nhật lên 0.7.0') && t.includes('Reload Window'))).toBe(true)
+  expect(await ui.find({ key: 'update' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /↻ Reload để áp dụng/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('cập nhật lỗi: toast lỗi ngắn, nút ⬆ còn để thử lại', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
+  seen.failClaude = true
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'update' })
+  await clock.settle()
+  expect(seen.toasts.some(t => t.startsWith('Cập nhật lỗi'))).toBe(true)
+  expect(seen.cmds.filter(c => c[0] === 'claude').length).toBe(1) // lệnh đầu lỗi thì dừng
+  expect((await ui.find({ key: 'update' }))?.type).toBe('Button')
+  await ui.unmount()
+})
+
+test('/conductor update: có bản mới thì chạy cập nhật; không có thì báo không có bản mới', async ($, on) => {
+  const { seen } = updateSetup(on, '0.6.0', '0.7.0')
+  on('command.run', () => ({ text: '' }))
+  const r = (await $.command.run({ command: 'conductor', args: 'update' } as never)) as { text: string }
+  expect(r.text).toContain('0.7.0')
+  expect(seen.cmds.filter(c => c[0] === 'claude').length).toBe(2)
+})
+
+test('bản trên GitHub có hậu tố (0.7.0-beta.1) chỉ lấy x.y.z; không khớp x.y.z thì không có nút', async ($, on) => {
+  const { clock } = updateSetup(on, '0.6.0', '0.7.0-beta.1')
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('bản trên GitHub không phải x.y.z (latest): không có nút', async ($, on) => {
+  const { clock } = updateSetup(on, '0.6.0', 'latest')
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'update' })).toBeUndefined()
+  await ui.unmount()
+})
+
+// ---- Làm tiếp giữ loai; tiêu đề một dòng; Mở hết giữ khối việc gần đây ----
+
+test('tiep_phien của việc review không truyền loai: vẫn chỉ đọc (không acceptEdits dù cho_sua=true), không gắn lại lời dặn', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  stubConv(on)
+  presetStore = { jobs: [JOB({ id: 'rv', title: 'Review diff', loai: 'review', choSua: false, workerSession: 's-rv' })] }
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
+  await $.tool.run({ tool: TOOL, viec: 'Làm tiếp', cho_sua: true, tai_khoan: 2, tiep_phien: 's-rv' } as never)
+  expect(spawned.length).toBe(1)
+  expect(spawned[0]).not.toContain('acceptEdits')
+  expect(spawned[0]?.slice(-2)).toEqual(['--resume', 's-rv'])
+  expect(lastInputs[0]).toBe('Làm tiếp')
+})
+
+test('viec_da_giao: dòng làm tiếp của việc review có loai=review', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = { jobs: [JOB({ id: 'rv', loai: 'review', workerSession: 's-rv' })] }
+  mock.store(on, takeStore())
+  stubConv(on)
+  const t = textOf(await $.tool.run({ tool: TOOL_LIST } as never))
+  expect(t).toContain('tiep_phien="s-rv"')
+  expect(t).toContain('loai=review')
+})
+
+test('tiêu đề subagent nhiều dòng được gộp thành một dòng trên thẻ', async ($, on) => {
+  treeBase(on)
+  await spawn($, 'Dòng một\n  Dòng hai', 'conductor:coder')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^Dòng một Dòng hai$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Mở hết giữ khối việc gần đây đang mở; Thu hết thì đóng', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = { jobs: [JOB({ id: 'h1', title: 'Việc xong', state: 'ok', endedAt: T0 - 120_000 })] }
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubConv(on)
+  await status($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'history-toggle' })
+  expect(await ui.find({ type: 'Text', text: /✓ Việc xong/ })).toBeDefined()
+  await ui.press({ key: 'expand-all' })
+  expect(await ui.find({ type: 'Text', text: /✓ Việc xong/ })).toBeDefined()
+  await ui.press({ key: 'collapse-all' })
+  expect(await ui.find({ type: 'Text', text: /✓ Việc xong/ })).toBeUndefined()
+  await ui.unmount()
 })

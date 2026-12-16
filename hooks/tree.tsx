@@ -2,14 +2,29 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Hook } from 'claude-code'
 
 import type { ConductorJob, ConductorNode, ConductorStep, PrioLevel, PrioMap, QuotaAccount } from '../types'
-import { fmtAgo, jobEnd, readJobs, sameDir } from './journal.tsx'
+import { KIND_LABEL, fmtAgo, jobEnd, readJobs, sameDir } from './journal.tsx'
 
 type RenderEvent = Parameters<Hook<'ui.render'>>[1]
 
 export const PANE = 'conductor-tree'
 
 export const tree = atom({ plugin: 'conductor', key: 'tree' } as const, {} as Record<string, ConductorNode>, { shape: 'tree-1' })
-export const collapsed = atom({ plugin: 'conductor', key: 'collapsed' } as const, [] as string[], { shape: 'collapsed-1' })
+/** Các thẻ đang MỞ (hiện bước). Mặc định rỗng = mọi thẻ thu gọn; '~history' = khối việc gần đây đang mở. */
+export const expanded = atom({ plugin: 'conductor', key: 'expanded' } as const, [] as string[], { shape: 'expanded-1' })
+/** Phiên bản đang cài / mới nhất trên GitHub ('' = chưa biết) và giai đoạn cập nhật: '' | 'busy' | 'done'. */
+export const curVersion = atom({ plugin: 'conductor', key: 'curVersion' } as const, '')
+export const latestVersion = atom({ plugin: 'conductor', key: 'latestVersion' } as const, '')
+export const updatePhase = atom({ plugin: 'conductor', key: 'updatePhase' } as const, '')
+
+/** So semver dạng x.y.z (bỏ hậu tố -beta…): true khi `a` mới hơn `b`. Chuỗi không đọc được thì false. */
+export function isNewer(a: string, b: string): boolean {
+  const parse = (v: string) => /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim())?.slice(1, 4).map(Number)
+  const x = parse(a)
+  const y = parse(b)
+  if (!x || !y) return false
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return (x[i] ?? 0) > (y[i] ?? 0)
+  return false
+}
 export const accounts = atom({ plugin: 'conductor', key: 'accounts' } as const, [] as QuotaAccount[], { shape: 'accounts-1' })
 export const quotaAt = atom({ plugin: 'conductor', key: 'quotaAt' } as const, 0)
 export const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, '')
@@ -118,13 +133,14 @@ export async function ensureMain($: EngineInterface, model?: string): Promise<vo
 
 export async function addNode(
   $: EngineInterface,
-  n: Pick<ConductorNode, 'id' | 'parent' | 'kind' | 'title' | 'model'> & Partial<Pick<ConductorNode, 'account' | 'agentType' | 'toolUseId'>>,
+  n: Pick<ConductorNode, 'id' | 'parent' | 'kind' | 'title' | 'model'> & Partial<Pick<ConductorNode, 'account' | 'agentType' | 'toolUseId' | 'loai'>>,
 ): Promise<void> {
   await ensureMain($)
   const now = await $.clock.now()
   await update($, tree, t => {
     const parent = t[n.parent] ? n.parent : 'main'
-    const node: ConductorNode = { ...n, parent, state: 'run', startedAt: now, steps: [], stepCount: 0 }
+    // Tiêu đề một dòng (mô tả subagent có thể nhiều dòng): cardHeight tính 1 dòng cho tên việc.
+    const node: ConductorNode = { ...n, title: n.title.replace(/\s+/g, ' ').trim(), parent, state: 'run', startedAt: now, steps: [], stepCount: 0 }
     return prune({ ...t, [n.id]: node })
   }, { lasts: 'transcript' })
 }
@@ -192,22 +208,47 @@ function fmtReset(iso: string | undefined, now: number): string {
 
 const left = (pct: number | undefined) => (pct == null ? '?' : String(Math.max(0, Math.round(100 - pct))))
 
+/** Chiều rộng cột nối giữa thẻ cha và thẻ con (ký tự). */
+const CONN_W = 6
+const BLANK = ' '.repeat(CONN_W)
+const BAR = '  │   '
+
+/**
+ * Các dòng của cột nối trước một thẻ con, cao đúng `h` dòng (chiều cao cây con của nó) để đường dọc liền mạch giữa các thẻ con.
+ * Dòng 1 là dòng tiêu đề của thẻ (dòng 0 là viền trên) nên nhánh `▶` nằm ở đó.
+ * Types của Box không có viền từng cạnh (chỉ `borderStyle` vẽ cả bốn), nên vẽ bằng các dòng chữ cùng chiều cao.
+ */
+export function connectorLines(pos: 'only' | 'first' | 'mid' | 'last', h: number): string[] {
+  const rows = Math.max(2, h)
+  const out: string[] = []
+  for (let r = 0; r < rows; r++) {
+    if (r === 1) out.push(pos === 'only' ? '────▶ ' : pos === 'first' ? '──┬─▶ ' : pos === 'mid' ? '  ├─▶ ' : '  └─▶ ')
+    else if (pos === 'only' || (pos === 'first' && r === 0)) out.push(BLANK)
+    else if (pos === 'last' && r > 1) out.push(BLANK)
+    else out.push(BAR)
+  }
+  return out
+}
+
 const ICON: Record<string, string> = { run: '●', ok: '✓', err: '✗', hang: '⚠' }
 const COLOR: Record<string, string> = { run: 'claude', ok: 'success', err: 'error', hang: 'warning' }
 
 /** Vẽ pane: cây ngang trái → phải, mỗi nút là một thẻ có các bước bên trong. */
-/** Mã trong atom `collapsed` cho biết danh sách việc đã xong ở khối VIỆC TRƯỚC ĐÓ đang mở (mặc định thu gọn). */
+/** Mã trong atom `expanded` cho biết danh sách việc đã xong ở khối VIỆC TRƯỚC ĐÓ đang mở (mặc định thu gọn). */
 const HISTORY_OPEN = '~history'
 const MAX_HISTORY = 5
 
 export async function renderPane(
   $: EngineInterface,
   e: RenderEvent,
-  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void },
+  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void; onUpdate: () => void },
 ) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const t = await read($, tree)
-  const closed = new Set(await read($, collapsed))
+  const opened = new Set(await read($, expanded))
+  const cur = await read($, curVersion)
+  const latest = await read($, latestVersion)
+  const phase = await read($, updatePhase)
   const accs = await read($, accounts)
   const at = await read($, quotaAt)
   const qErr = await read($, quotaErr)
@@ -223,26 +264,29 @@ export async function renderPane(
     .filter(j => j.state === 'ok' || j.state === 'err' || j.state === 'hang')
     .sort((a, b) => jobEnd(b) - jobEnd(a))
     .slice(0, MAX_HISTORY)
-  const historyOpen = closed.has(HISTORY_OPEN)
+  const historyOpen = opened.has(HISTORY_OPEN)
 
   const children = (id: string) =>
     Object.values(t)
       .filter(n => n.parent === id && n.id !== id)
       .sort((a, b) => a.startedAt - b.startedAt)
 
-  const toggle = (id: string) => update($, collapsed, c => (c.includes(id) ? c.filter(x => x !== id) : [...c, id]), { lasts: 'transcript' })
+  const toggle = (id: string) => update($, expanded, c => (c.includes(id) ? c.filter(x => x !== id) : [...c, id]), { lasts: 'transcript' })
+  // Mở hết các thẻ; khối "việc gần đây" đang mở thì giữ nguyên.
+  const expandAll = () => update($, expanded, c => [...Object.keys(t), ...(c.includes(HISTORY_OPEN) ? [HISTORY_OPEN] : [])], { lasts: 'transcript' })
+  const collapseAll = () => update($, expanded, () => [], { lasts: 'transcript' })
 
   /** Email của tài khoản worker CLI, nếu có trong dữ liệu quota. */
   const cliEmail = (n: ConductorNode) => (n.kind === 'cli' && n.account !== undefined ? accs.find(a => a.number === n.account)?.email : undefined)
 
   const card = (n: ConductorNode) => {
-    const open = !closed.has(n.id)
+    const open = opened.has(n.id)
     // Có email (hiện ở dòng mờ bên dưới) thì bỏ "@TK{n}" khỏi tiêu đề; không có email thì giữ.
     const tk = n.account !== undefined && !cliEmail(n) ? `@TK${n.account}` : ''
     const who =
       n.kind === 'main'
         ? `Điều phối${n.model ? ` · ${n.model}` : ''}`
-        : `${n.kind === 'cli' ? 'CLI' : (n.agentType ?? 'subagent')} · ${n.model || '?'}${tk}`
+        : `${n.kind === 'cli' ? `CLI${n.loai && n.loai !== 'lam' ? ` ${KIND_LABEL[n.loai]}` : ''}` : (n.agentType ?? 'subagent')} · ${n.model || '?'}${tk}`
     const meta = `${open ? '▾' : '▸'} ${n.stepCount} bước · ${fmtDuration((n.endedAt ?? now) - n.startedAt)}${n.cost !== undefined ? ` · ~${n.cost.toFixed(2)} USD` : ''}`
     return (
       <Box key={`card-${n.id}`} flexDirection="column" borderStyle="round" borderColor={COLOR[n.state]} paddingX={1} width={38} flexShrink={0}>
@@ -252,7 +296,7 @@ export async function renderPane(
         {n.kind !== 'main' && <Text wrap="truncate-end">{n.title}</Text>}
         {cliEmail(n) && <Text dimColor wrap="truncate-end">{cliEmail(n)}</Text>}
         <Button key={`toggle-${n.id}`} plain onPress={() => toggle(n.id)}>
-          <Text dimColor>{meta}</Text>
+          <Text dimColor wrap="truncate-end">{meta}</Text>
         </Button>
         {open &&
           n.steps.slice(-SHOWN_STEPS).map(s => (
@@ -270,6 +314,21 @@ export async function renderPane(
     )
   }
 
+  /** Số dòng của thẻ (khớp `card`: viền 2 + tiêu đề + [tên việc] + [email] + dòng bước/thời gian + các bước + [… bước trước] + [xem transcript]). */
+  const cardHeight = (n: ConductorNode) => {
+    const open = opened.has(n.id)
+    return (
+      2 + 1 + (n.kind !== 'main' ? 1 : 0) + (cliEmail(n) ? 1 : 0) + 1 +
+      (open ? Math.min(n.steps.length, SHOWN_STEPS) + (n.stepCount > SHOWN_STEPS ? 1 : 0) : 0) +
+      (n.kind === 'subagent' ? 1 : 0)
+    )
+  }
+  /** Chiều cao của cả cây con: lớn hơn của thẻ và cột các thẻ con xếp dọc. */
+  const subtreeHeight = (n: ConductorNode, depth: number): number => {
+    const kids = depth >= MAX_DEPTH ? [] : children(n.id)
+    return Math.max(cardHeight(n), kids.reduce((s, c) => s + subtreeHeight(c, depth + 1), 0))
+  }
+
   const branch = (n: ConductorNode, depth: number): ReturnType<typeof card> => {
     const kids = depth >= MAX_DEPTH ? [] : children(n.id)
     return (
@@ -277,14 +336,22 @@ export async function renderPane(
         {card(n)}
         {kids.length > 0 && (
           <Box key={`kids-${n.id}`} flexDirection="column" flexShrink={0}>
-            {kids.map((c, i) => (
-              <Box key={`edge-${c.id}`} flexDirection="row" alignItems="flex-start" flexShrink={0}>
-                <Box marginTop={1} flexShrink={0}>
-                  <Text color="subtle">{kids.length === 1 ? '────▶ ' : i === 0 ? '──┬─▶ ' : i === kids.length - 1 ? '  └─▶ ' : '  ├─▶ '}</Text>
+            {kids.map((c, i) => {
+              const pos = kids.length === 1 ? 'only' : i === 0 ? 'first' : i === kids.length - 1 ? 'last' : 'mid'
+              return (
+                <Box key={`edge-${c.id}`} flexDirection="row" alignItems="flex-start" flexShrink={0}>
+                  {/* Cột nối cao đúng bằng cây con: đường dọc liền từ thẻ con đầu đến thẻ con cuối, mỗi thẻ rẽ ra bằng ▶. */}
+                  <Box flexDirection="column" flexShrink={0}>
+                    {connectorLines(pos, subtreeHeight(c, depth + 1)).map((line, r) => (
+                      <Text key={`conn-${c.id}-${r}`} color="subtle">
+                        {line}
+                      </Text>
+                    ))}
+                  </Box>
+                  {branch(c, depth + 1)}
                 </Box>
-                {branch(c, depth + 1)}
-              </Box>
-            ))}
+              )
+            })}
           </Box>
         )}
       </Box>
@@ -296,9 +363,46 @@ export async function renderPane(
   const runningCount = counts.filter(n => n.state === 'run').length
   return (
     <Box flexDirection="column">
-      <Text bold>
-        CONDUCTOR <Text dimColor>· {runningCount} đang chạy · {counts.length} việc</Text>
-      </Text>
+      <Box flexDirection="row" flexWrap="wrap" flexShrink={0}>
+        <Text bold>
+          CONDUCTOR <Text dimColor>· {runningCount} đang chạy · {counts.length} việc</Text>
+        </Text>
+        {cur ? (
+          <Box flexShrink={0}>
+            <Text dimColor>{` · bản ${cur}`}</Text>
+          </Box>
+        ) : null}
+        <Box flexShrink={0}>
+          <Text>{'  '}</Text>
+        </Box>
+        <Button key="expand-all" plain onPress={() => void expandAll()}>
+          <Text dimColor>▾ Mở hết</Text>
+        </Button>
+        <Box flexShrink={0}>
+          <Text>{'  '}</Text>
+        </Box>
+        <Button key="collapse-all" plain onPress={() => void collapseAll()}>
+          <Text dimColor>▸ Thu hết</Text>
+        </Button>
+        {phase === 'busy' ? (
+          <Box flexShrink={0}>
+            <Text dimColor>{'  đang cập nhật…'}</Text>
+          </Box>
+        ) : phase === 'done' ? (
+          <Box flexShrink={0}>
+            <Text color="success">{'  ↻ Reload để áp dụng'}</Text>
+          </Box>
+        ) : (
+          isNewer(latest, cur) && (
+            <Box flexShrink={0}>
+              <Text>{'  '}</Text>
+              <Button key="update" plain onPress={quotaOpts.onUpdate}>
+                <Text color="claude">{`⬆ Cập nhật bản ${latest}`}</Text>
+              </Button>
+            </Box>
+          )
+        )}
+      </Box>
       <Box flexDirection="row" flexShrink={0}>
         <Text dimColor wrap="truncate-end">
           {`TÀI KHOẢN · ${busy ? 'đang đọc…' : at > 0 ? `cập nhật ${Math.max(0, Math.floor((now - at) / 60_000))}' trước` : 'chưa đọc'} `}

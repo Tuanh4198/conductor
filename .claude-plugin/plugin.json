@@ -1,8 +1,11 @@
 {
   "name": "conductor",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap; pane cây điều phối.",
   "types": "./types/index.d.ts",
+  "network": {
+    "hosts": ["raw.githubusercontent.com"]
+  },
   "userConfig": {
     "openPanel": {
       "type": "boolean",
