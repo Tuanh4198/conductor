@@ -35,6 +35,21 @@ export type ConductorNode = {
   cost?: number
 }
 
+/** Một mục trong todo list của phiên điều phối (chép từ input TodoWrite). */
+export type ConductorTodo = {
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+  activeForm: string
+}
+
+/** Một câu hỏi đang chờ người dùng trả lời (tool `cho_tra_loi`). */
+export type ConductorQuestion = {
+  /** Mã ngắn: q1, q2… */
+  id: string
+  text: string
+  askedAt: number
+}
+
 /** Một tài khoản cswap với quota còn lại (đọc từ `cswap list --json`). */
 export type QuotaAccount = {
   number: number
@@ -128,6 +143,14 @@ declare module 'claude-code' {
       tree: Shaped<Record<string, ConductorNode>>
       /** Các thẻ đang mở (mặc định rỗng: mọi thẻ thu gọn). */
       expanded: Shaped<string[]>
+      /** Todo list của phiên điều phối (TodoWrite, chỉ phiên chính). */
+      todos: Shaped<ConductorTodo[]>
+      /** Câu hỏi đang chờ người dùng trả lời (tool cho_tra_loi). */
+      questions: Shaped<ConductorQuestion[]>
+      /** Số thứ tự câu hỏi đã cấp (id q{n} không dùng lại). */
+      questionSeq: Shaped<number>
+      /** Khối VIỆC CHỜ đang thu gọn (mặc định false = mở). */
+      pendingClosed: Shaped<boolean>
       /** Phiên bản plugin đang cài (từ plugin.json); rỗng = chưa đọc. */
       curVersion: string
       /** Phiên bản mới nhất trên GitHub; rỗng = chưa biết. */

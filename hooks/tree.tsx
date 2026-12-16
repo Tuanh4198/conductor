@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Hook } from 'claude-code'
 
-import type { ConductorJob, ConductorNode, ConductorStep, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import type { ConductorJob, ConductorNode, ConductorQuestion, ConductorStep, ConductorTodo, PrioLevel, PrioMap, QuotaAccount } from '../types'
 import { KIND_LABEL, fmtAgo, jobEnd, readJobs, sameDir } from './journal.tsx'
 
 type RenderEvent = Parameters<Hook<'ui.render'>>[1]
@@ -11,6 +11,11 @@ export const PANE = 'conductor-tree'
 export const tree = atom({ plugin: 'conductor', key: 'tree' } as const, {} as Record<string, ConductorNode>, { shape: 'tree-1' })
 /** Các thẻ đang MỞ (hiện bước). Mặc định rỗng = mọi thẻ thu gọn; '~history' = khối việc gần đây đang mở. */
 export const expanded = atom({ plugin: 'conductor', key: 'expanded' } as const, [] as string[], { shape: 'expanded-1' })
+/** Todo list của phiên điều phối và câu hỏi chờ người dùng (cùng địa chỉ với atom ghi ở register.tsx). */
+export const todos = atom({ plugin: 'conductor', key: 'todos' } as const, [] as ConductorTodo[], { shape: 'todos-1' })
+export const questions = atom({ plugin: 'conductor', key: 'questions' } as const, [] as ConductorQuestion[], { shape: 'questions-1' })
+/** Khối VIỆC CHỜ đang thu gọn: mặc định false = MỞ (khác `expanded`, mặc định thu gọn). */
+export const pendingClosed = atom({ plugin: 'conductor', key: 'pendingClosed' } as const, false, { shape: 'pending-closed-1' })
 /** Phiên bản đang cài / mới nhất trên GitHub ('' = chưa biết) và giai đoạn cập nhật: '' | 'busy' | 'done'. */
 export const curVersion = atom({ plugin: 'conductor', key: 'curVersion' } as const, '')
 export const latestVersion = atom({ plugin: 'conductor', key: 'latestVersion' } as const, '')
@@ -118,6 +123,31 @@ export async function markStaleNodes($: EngineInterface, alive: ReadonlySet<stri
     for (const n of stale) out[n.id] = { ...n, state: 'hang', endedAt: now, steps: n.steps.map(s => (s.state === 'run' ? { ...s, state: 'err' as const } : s)) }
     return out
   }, { lasts: 'transcript' })
+}
+
+/**
+ * Dọn các nút đã xong ('ok') khỏi cây. Giữ nút gốc, nút đang chạy / lỗi / treo, và mọi tổ tiên của các nút giữ lại (không mồ côi).
+ * Nhật ký việc (VIỆC TRƯỚC ĐÓ) không đụng. Trả số nút đã bỏ.
+ */
+export async function clearDone($: EngineInterface): Promise<number> {
+  let removed = 0
+  let removedIds: string[] = []
+  await update($, tree, t => {
+    const keep = new Set<string>(['main'])
+    for (const n of Object.values(t)) {
+      if (n.state === 'ok') continue
+      // Giữ nút và cả chuỗi cha (chặn vòng lặp cha – con bằng tập đã thấy).
+      for (let cur: ConductorNode | undefined = n; cur && !keep.has(cur.id); cur = t[cur.parent]) keep.add(cur.id)
+    }
+    const out: Record<string, ConductorNode> = {}
+    for (const [id, n] of Object.entries(t)) if (keep.has(id)) out[id] = n
+    removedIds = Object.keys(t).filter(id => !keep.has(id))
+    removed = removedIds.length
+    return removed ? out : t
+  }, { lasts: 'transcript' })
+  // Nút đã bỏ không còn để mở / đóng: dọn khỏi danh sách thẻ đang mở.
+  if (removedIds.length) await update($, expanded, c => c.filter(id => !removedIds.includes(id)), { lasts: 'transcript' })
+  return removed
 }
 
 /** Bảo đảm có nút gốc (phiên điều phối). */
@@ -237,6 +267,8 @@ const COLOR: Record<string, string> = { run: 'claude', ok: 'success', err: 'erro
 /** Mã trong atom `expanded` cho biết danh sách việc đã xong ở khối VIỆC TRƯỚC ĐÓ đang mở (mặc định thu gọn). */
 const HISTORY_OPEN = '~history'
 const MAX_HISTORY = 5
+/** Số dòng việc (đang làm + chờ) tối đa hiện trong khối VIỆC CHỜ. */
+const MAX_TODO_LINES = 8
 
 export async function renderPane(
   $: EngineInterface,
@@ -266,6 +298,17 @@ export async function renderPane(
     .slice(0, MAX_HISTORY)
   const historyOpen = opened.has(HISTORY_OPEN)
 
+  // Khối VIỆC CHỜ: todo của điều phối + câu hỏi chờ người dùng + việc gián đoạn (chi tiết, nút làm tiếp ở VIỆC TRƯỚC ĐÓ: không hiện lặp).
+  const todoList = await read($, todos)
+  const questionList = await read($, questions)
+  const pendingShut = await read($, pendingClosed)
+  const todoActive = todoList.filter(x => x.status === 'in_progress')
+  const todoWaiting = todoList.filter(x => x.status === 'pending')
+  const todoDone = todoList.length - todoActive.length - todoWaiting.length
+  const todoLines = [...todoActive.map(x => ({ active: true, text: x.activeForm || x.content })), ...todoWaiting.map(x => ({ active: false, text: x.content }))]
+  const pendingCount = todoActive.length + todoWaiting.length + questionList.length + broken.length
+  const showPending = todoList.length > 0 || questionList.length > 0 || broken.length > 0
+
   const children = (id: string) =>
     Object.values(t)
       .filter(n => n.parent === id && n.id !== id)
@@ -275,9 +318,18 @@ export async function renderPane(
   // Mở hết các thẻ; khối "việc gần đây" đang mở thì giữ nguyên.
   const expandAll = () => update($, expanded, c => [...Object.keys(t), ...(c.includes(HISTORY_OPEN) ? [HISTORY_OPEN] : [])], { lasts: 'transcript' })
   const collapseAll = () => update($, expanded, () => [], { lasts: 'transcript' })
+  const togglePending = () => update($, pendingClosed, c => !c, { lasts: 'transcript' })
+  const doneQuestion = (id: string) => update($, questions, q => q.filter(x => x.id !== id), { lasts: 'transcript' })
 
   /** Email của tài khoản worker CLI, nếu có trong dữ liệu quota. */
   const cliEmail = (n: ConductorNode) => (n.kind === 'cli' && n.account !== undefined ? accs.find(a => a.number === n.account)?.email : undefined)
+
+  // Phiên điều phối: model đọc sống từ phiên (như /model; không có thì dùng model đã ghi trong nút), tài khoản = tài khoản cswap đang đăng nhập.
+  const mainModel = await $.session.model().catch(() => '')
+  const activeAcc = accs.find(a => a.active)
+  const mainAccount = activeAcc ? activeAcc.email ?? `TK${activeAcc.number}` : ''
+  /** Dòng mờ dưới tiêu đề thẻ: email tài khoản worker (thẻ CLI) hoặc tài khoản điều phối (thẻ main). */
+  const subLine = (n: ConductorNode) => (n.kind === 'main' ? (mainAccount ? `${mainAccount} · tài khoản điều phối` : undefined) : cliEmail(n))
 
   const card = (n: ConductorNode) => {
     const open = opened.has(n.id)
@@ -285,7 +337,7 @@ export async function renderPane(
     const tk = n.account !== undefined && !cliEmail(n) ? `@TK${n.account}` : ''
     const who =
       n.kind === 'main'
-        ? `Điều phối${n.model ? ` · ${n.model}` : ''}`
+        ? `Điều phối${mainModel || n.model ? ` · ${mainModel || n.model}` : ''}`
         : `${n.kind === 'cli' ? `CLI${n.loai && n.loai !== 'lam' ? ` ${KIND_LABEL[n.loai]}` : ''}` : (n.agentType ?? 'subagent')} · ${n.model || '?'}${tk}`
     const meta = `${open ? '▾' : '▸'} ${n.stepCount} bước · ${fmtDuration((n.endedAt ?? now) - n.startedAt)}${n.cost !== undefined ? ` · ~${n.cost.toFixed(2)} USD` : ''}`
     return (
@@ -294,7 +346,7 @@ export async function renderPane(
           {ICON[n.state]} {who}
         </Text>
         {n.kind !== 'main' && <Text wrap="truncate-end">{n.title}</Text>}
-        {cliEmail(n) && <Text dimColor wrap="truncate-end">{cliEmail(n)}</Text>}
+        {subLine(n) && <Text dimColor wrap="truncate-end">{subLine(n)}</Text>}
         <Button key={`toggle-${n.id}`} plain onPress={() => toggle(n.id)}>
           <Text dimColor wrap="truncate-end">{meta}</Text>
         </Button>
@@ -318,7 +370,7 @@ export async function renderPane(
   const cardHeight = (n: ConductorNode) => {
     const open = opened.has(n.id)
     return (
-      2 + 1 + (n.kind !== 'main' ? 1 : 0) + (cliEmail(n) ? 1 : 0) + 1 +
+      2 + 1 + (n.kind !== 'main' ? 1 : 0) + (subLine(n) ? 1 : 0) + 1 +
       (open ? Math.min(n.steps.length, SHOWN_STEPS) + (n.stepCount > SHOWN_STEPS ? 1 : 0) : 0) +
       (n.kind === 'subagent' ? 1 : 0)
     )
@@ -383,6 +435,12 @@ export async function renderPane(
         </Box>
         <Button key="collapse-all" plain onPress={() => void collapseAll()}>
           <Text dimColor>▸ Thu hết</Text>
+        </Button>
+        <Box flexShrink={0}>
+          <Text>{'  '}</Text>
+        </Box>
+        <Button key="clear-done" plain onPress={() => void clearDone($)}>
+          <Text dimColor>🧹 Dọn việc xong</Text>
         </Button>
         {phase === 'busy' ? (
           <Box flexShrink={0}>
@@ -490,6 +548,38 @@ export async function renderPane(
                 {`${j.state === 'ok' ? '✓' : '✗'} ${j.title} · ${j.model} · ${fmtAgo(now - jobEnd(j))}`}
               </Text>
             ))}
+        </Box>
+      )}
+      {showPending && (
+        <Box flexDirection="column" flexShrink={0} marginTop={1}>
+          <Button key="pending-toggle" plain onPress={() => void togglePending()}>
+            <Text bold>{`${pendingShut ? '▸' : '▾'} VIỆC CHỜ · ${pendingCount}`}</Text>
+          </Button>
+          {!pendingShut && (
+            <Box flexDirection="column" flexShrink={0}>
+              {todoLines.slice(0, MAX_TODO_LINES).map((x, i) => (
+                <Text key={`todo-${i}`} color={x.active ? 'claude' : undefined} wrap="truncate-end">
+                  {`${x.active ? '▶' : '○'} ${x.text}`}
+                </Text>
+              ))}
+              {todoLines.length > MAX_TODO_LINES && <Text dimColor>{`… ${todoLines.length - MAX_TODO_LINES} việc nữa`}</Text>}
+              {todoDone > 0 && <Text dimColor>{`✓ ${todoDone} việc đã xong`}</Text>}
+              {broken.length > 0 && <Text color="warning" wrap="truncate-end">{`⚠ ${broken.length} việc gián đoạn — xem bên trên`}</Text>}
+              {questionList.map(q => (
+                <Box key={`question-${q.id}`} flexDirection="row" flexShrink={0}>
+                  <Box flexShrink={1}>
+                    <Text color="warning" wrap="truncate-end">{`? ${q.text}`}</Text>
+                  </Box>
+                  <Box flexShrink={0}>
+                    <Text>{'  '}</Text>
+                  </Box>
+                  <Button key={`q-done-${q.id}`} plain onPress={() => void doneQuestion(q.id)}>
+                    <Text color="suggestion">✓</Text>
+                  </Button>
+                </Box>
+              ))}
+            </Box>
+          )}
         </Box>
       )}
       {main ? (

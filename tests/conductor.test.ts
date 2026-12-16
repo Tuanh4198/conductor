@@ -1368,3 +1368,254 @@ test('Mở hết giữ khối việc gần đây đang mở; Thu hết thì đó
   expect(await ui.find({ type: 'Text', text: /✓ Việc xong/ })).toBeUndefined()
   await ui.unmount()
 })
+
+// ---- 0.7.0: Dọn việc xong, VIỆC CHỜ (todo, câu hỏi chờ, việc gián đoạn) ----
+
+const TOOL_ASK = 'mcp__conductor__cho_tra_loi'
+const TODO = (content: string, s: 'pending' | 'in_progress' | 'completed', activeForm?: string) => ({ content, status: s, activeForm: activeForm ?? content })
+
+/** Cây mẫu: Cha (xong) có con Con (đang chạy); Xong (xong); Loi (lỗi); Chay (đang chạy). */
+async function doneTree($: Parameters<typeof spawn>[0] & { agent: { report: (x: never) => Promise<unknown> } }) {
+  await spawn($, 'Cha', 'conductor:coder')
+  await spawn($, 'Con', 'conductor:search', 'ag-Cha')
+  await spawn($, 'Xong', 'conductor:search')
+  await spawn($, 'Loi', 'conductor:search')
+  await spawn($, 'Chay', 'conductor:search')
+  const report = (id: string, st: string) => $.agent.report({ agentId: `ag-${id}`, subagentType: 'conductor:search', status: st, text: 'x', provider: { plugin: 'conductor', tier: 'user' } } as never)
+  await report('Cha', 'completed')
+  await report('Xong', 'completed')
+  await report('Loi', 'failed')
+}
+
+test('pane: 🧹 Dọn việc xong bỏ nút xong, giữ main / chạy / lỗi và nhánh cha của nút giữ lại', async ($, on) => {
+  treeBase(on)
+  await doneTree($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'clear-done' }))?.type).toBe('Button')
+  expect(await ui.find({ type: 'Text', text: /^Xong$/ })).toBeDefined()
+  await ui.press({ key: 'clear-done' })
+  expect(await ui.find({ type: 'Text', text: /^Xong$/ })).toBeUndefined()
+  for (const keep of [/^Cha$/, /^Con$/, /^Loi$/, /^Chay$/, /Điều phối/]) expect(await ui.find({ type: 'Text', text: keep })).toBeDefined()
+  await ui.unmount()
+})
+
+test('/conductor don: dọn như nút, báo số việc; nhật ký việc (viec_da_giao) không đổi; chạy lại thì báo không có gì', async ($, on) => {
+  treeBase(on)
+  presetStore = { jobs: [JOB({ id: 'h1', title: 'Việc cũ đã xong', state: 'ok', endedAt: T0 - 1000 })] }
+  mock.store(on, takeStore())
+  stubConv(on)
+  on('command.run', () => ({ text: '' }))
+  await doneTree($)
+  const r = (await $.command.run({ command: 'conductor', args: 'don' } as never)) as { text: string }
+  expect(r.text).toContain('Đã dọn 1 việc')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^Xong$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Cha$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Loi$/ })).toBeDefined()
+  await ui.unmount()
+  expect((await listed($)).items.map(i => i.title)).toEqual(['Việc cũ đã xong'])
+  expect(((await $.command.run({ command: 'conductor', args: 'don' } as never)) as { text: string }).text).toContain('Không có việc xong')
+})
+
+test('TodoWrite của phiên chính cập nhật VIỆC CHỜ: đang làm (claude) trước, chờ sau, dòng đã xong mờ; header đếm đang làm + chờ', async ($, on) => {
+  treeBase(on)
+  await $.tool.call({ tool: 'TodoWrite', todos: [TODO('Viết test', 'pending'), TODO('Sửa API', 'in_progress', 'Đang sửa API'), TODO('Đọc code', 'completed'), TODO('Review', 'pending'), TODO('Xong 2', 'completed')] } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^▾ VIỆC CHỜ · 3$/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^▶ Đang sửa API$/ }))?.props.color).toBe('claude')
+  expect(await ui.find({ type: 'Text', text: /^○ Viết test$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^○ Review$/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^✓ 2 việc đã xong$/ }))?.props.dimColor).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /Đọc code/ })).toBeUndefined() // việc đã xong chỉ đếm, không liệt kê
+  expect(((await ui.findAll({ type: 'Text', text: /^[▶○] / }))[0])?.props.color).toBe('claude') // đang làm đứng trước chờ
+  await ui.unmount()
+})
+
+test('VIỆC CHỜ hiện tối đa 8 dòng việc rồi "… n việc nữa"', async ($, on) => {
+  treeBase(on)
+  await $.tool.call({ tool: 'TodoWrite', todos: Array.from({ length: 11 }, (_, i) => TODO(`Việc ${i + 1}`, 'pending')) } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.findAll({ type: 'Text', text: /^○ Việc / })).length).toBe(8)
+  expect(await ui.find({ type: 'Text', text: /^… 3 việc nữa$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^▾ VIỆC CHỜ · 11$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('TodoWrite của subagent không đổi VIỆC CHỜ', async ($, on) => {
+  treeBase(on)
+  await spawn($, 'Sua', 'conductor:coder')
+  await $.tool.call({ tool: 'TodoWrite', agentId: 'ag-Sua', todos: [TODO('Việc của subagent', 'in_progress')] } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /VIỆC CHỜ/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Việc của subagent/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('TodoWrite của worker (CONDUCTOR_WORKER=1) không đổi VIỆC CHỜ', async ($, on) => {
+  mock.env(on, { CONDUCTOR_WORKER: '1' })
+  mock.clock(on)
+  on('ui.status', () => ({ value: undefined }))
+  on('tool.call', () => ({ result: {} as never }))
+  await $.tool.call({ tool: 'TodoWrite', todos: [TODO('Việc worker', 'in_progress')] } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Việc worker/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('cho_tra_loi: thêm câu hỏi (id q1, q2), đóng theo id hoặc theo nguyên văn, xoá hết; bỏ câu trùng', async ($, on) => {
+  treeBase(on)
+  const ask = async (a: Record<string, unknown>) => textOf(await $.tool.run({ tool: TOOL_ASK, ...a } as never))
+  let t = await ask({ them: ['Dùng Postgres hay MySQL?', '  Deploy lên đâu? ', ''] })
+  expect(t).toContain('(2)')
+  expect(t).toContain('q1: Dùng Postgres hay MySQL?')
+  expect(t).toContain('q2: Deploy lên đâu?')
+  t = await ask({ them: ['dùng postgres hay mysql?', 'Có cần i18n không?'] }) // câu đầu trùng (không phân biệt hoa thường)
+  expect(t).toContain('(3)')
+  expect(t).toContain('q3: Có cần i18n không?')
+  t = await ask({ xong: ['q1', 'deploy lên đâu?'] })
+  expect(t).toContain('(1)')
+  expect(t).toContain('q3: Có cần i18n không?')
+  expect(t).not.toContain('q1:')
+  t = await ask({ them: ['Câu mới'], xoa_het: true }) // xoá hết rồi mới thêm
+  expect(t).toContain('(1)')
+  expect(t).toContain('q4: Câu mới') // bộ đếm không lùi dù đã xoá hết
+  expect(await ask({ xoa_het: true })).toContain('Không còn câu hỏi')
+})
+
+test('cho_tra_loi: đóng q3 rồi thêm câu mới thì được q4, không dùng lại q3', async ($, on) => {
+  treeBase(on)
+  const ask = async (a: Record<string, unknown>) => textOf(await $.tool.run({ tool: TOOL_ASK, ...a } as never))
+  await ask({ them: ['A?', 'B?', 'C?'] })
+  let t = await ask({ xong: ['q3'] })
+  expect(t).not.toContain('q3:')
+  t = await ask({ them: ['D?'] })
+  expect(t).toContain('q4: D?')
+  expect(t).not.toContain('q3:')
+})
+
+test('cho_tra_loi: xong theo nguyên văn khớp cả câu dài hơn 200 ký tự (cùng chuẩn hoá với them)', async ($, on) => {
+  treeBase(on)
+  const long = `Câu hỏi rất dài ${'x'.repeat(260)}?`
+  await $.tool.run({ tool: TOOL_ASK, them: [long] } as never)
+  const t = textOf(await $.tool.run({ tool: TOOL_ASK, xong: [`  ${long.toUpperCase()} `] } as never))
+  expect(t).toContain('Không còn câu hỏi')
+})
+
+test('cho_tra_loi: quá 20 câu thì bỏ câu cũ nhất và nói rõ trong kết quả', async ($, on) => {
+  treeBase(on)
+  const t = textOf(await $.tool.run({ tool: TOOL_ASK, them: Array.from({ length: 22 }, (_, i) => `Câu ${i + 1}?`) } as never))
+  expect(t).toContain('Đã bỏ 2 câu cũ nhất vì quá 20 câu')
+  expect(t).toContain('(20)')
+  expect(t).not.toContain('q1:')
+  expect(t).toContain('q3: Câu 3?')
+  expect(t).toContain('q22: Câu 22?')
+})
+
+test('TodoWrite xong hết thì danh sách bị xoá, khối VIỆC CHỜ biến mất (còn việc dở thì vẫn hiện số đã xong)', async ($, on) => {
+  treeBase(on)
+  await $.tool.call({ tool: 'TodoWrite', todos: [TODO('A', 'completed'), TODO('B', 'in_progress')] } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^✓ 1 việc đã xong$/ })).toBeDefined()
+  await $.tool.call({ tool: 'TodoWrite', todos: [TODO('A', 'completed'), TODO('B', 'completed')] } as never)
+  expect(await ui.find({ type: 'Text', text: /VIỆC CHỜ/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /đã xong/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('cho_tra_loi từ subagent bị từ chối, không ghi câu hỏi', async ($, on) => {
+  treeBase(on)
+  const t = textOf(await $.tool.run({ tool: TOOL_ASK, them: ['Câu của subagent?'], agentId: 'ag-x' } as never))
+  expect(t).toContain('Chỉ phiên điều phối')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Câu của subagent/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('pane: câu hỏi chờ hiện "? …" (vàng) kèm nút ✓; bấm ✓ bỏ đúng câu đó', async ($, on) => {
+  treeBase(on)
+  await $.tool.run({ tool: TOOL_ASK, them: ['Câu A?', 'Câu B?'] } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^▾ VIỆC CHỜ · 2$/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^\? Câu A\?$/ }))?.props.color).toBe('warning')
+  expect((await ui.find({ key: 'q-done-q1' }))?.type).toBe('Button')
+  expect((await ui.find({ key: 'q-done-q2' }))?.type).toBe('Button')
+  await ui.press({ key: 'q-done-q1' })
+  expect(await ui.find({ type: 'Text', text: /Câu A\?/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^\? Câu B\?$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^▾ VIỆC CHỜ · 1$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('VIỆC CHỜ: bấm pending-toggle thu gọn / mở (mặc định mở)', async ($, on) => {
+  treeBase(on)
+  await $.tool.run({ tool: TOOL_ASK, them: ['Câu A?'] } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^\? Câu A\?$/ })).toBeDefined()
+  await ui.press({ key: 'pending-toggle' })
+  expect(await ui.find({ type: 'Text', text: /^▸ VIỆC CHỜ · 1$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Câu A\?/ })).toBeUndefined()
+  await ui.press({ key: 'pending-toggle' })
+  expect(await ui.find({ type: 'Text', text: /^\? Câu A\?$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('VIỆC CHỜ: header = đang làm + chờ + câu hỏi + việc gián đoạn; việc gián đoạn chỉ một dòng nhắc, không lặp chi tiết', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  on('tool.call', () => ({ result: {} as never }))
+  presetStore = { jobs: [JOB({ workerSession: 'sess-1' })] }
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubConv(on)
+  await status($)
+  await $.tool.call({ tool: 'TodoWrite', todos: [TODO('A', 'in_progress'), TODO('B', 'pending'), TODO('C', 'completed')] } as never)
+  await $.tool.run({ tool: TOOL_ASK, them: ['Hỏi 1?', 'Hỏi 2?'] } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^▾ VIỆC CHỜ · 5$/ })).toBeDefined() // 1 + 1 + 2 câu hỏi + 1 gián đoạn
+  expect(await ui.find({ type: 'Text', text: /^⚠ 1 việc gián đoạn — xem bên trên$/ })).toBeDefined()
+  expect((await ui.findAll({ type: 'Text', text: /Sửa API om-order/ })).length).toBe(1) // chi tiết chỉ ở VIỆC TRƯỚC ĐÓ
+  expect((await ui.find({ key: 'resume-j1' }))?.type).toBe('Button')
+  await ui.unmount()
+})
+
+test('VIỆC CHỜ ẩn khi không có todo, câu hỏi, việc gián đoạn', async ($, on) => {
+  treeBase(on)
+  await spawn($, 'Sua', 'conductor:coder')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /VIỆC CHỜ/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+// ---- Thẻ Điều phối: model và tài khoản ngay từ đầu phiên ----
+
+test('thẻ Điều phối có model (đọc từ $.session.model) và dòng mờ email tài khoản đang đăng nhập ngay sau session.start, chưa cần spawn subagent', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubSession(on)
+  stubConv(on)
+  on('session.model', () => ({ value: 'claude-opus-5-5' }) as never)
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^● Điều phối · claude-opus-5-5$/ })).toBeDefined()
+  const line = await ui.find({ type: 'Text', text: /^a@example\.com · tài khoản điều phối$/ })
+  expect(line?.props.dimColor).toBe(true)
+  await ui.unmount()
+})
+
+test('thẻ Điều phối: không có tài khoản đang đăng nhập thì không có dòng tài khoản; không đọc được model thì dùng parentModel của subagent đầu tiên', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  countingCswap(on, JSON.stringify({ accounts: [{ number: 3, active: false, usageStatus: 'ok', usage: { fiveHour: { pct: 10 }, sevenDay: { pct: 10 } } }] }))
+  stubSession(on)
+  stubConv(on)
+  on('agent.spawn', (_$, e) => ({ model: 'claude-sonnet-5-5', agentId: `ag-${e.description}` }) as never)
+  on('tool.call', () => ({ result: {} as never }))
+  await startSession($)
+  await clock.settle()
+  await spawn($, 'Sua', 'conductor:coder')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^● Điều phối · claude-opus-5-5$/ })).toBeDefined() // parentModel của spawn
+  expect(await ui.find({ type: 'Text', text: /tài khoản điều phối/ })).toBeUndefined()
+  await ui.unmount()
+})

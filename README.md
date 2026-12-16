@@ -15,7 +15,8 @@ Việc có thể giao cho các tài khoản Claude khác (quản lý bằng `csw
 | Nhắc review | Hết lượt mà còn code chưa review (`giao_viec` `loai='review'`, hoặc `conductor:reviewer` khi không giao được) thì tự gửi lượt nhắc (tối đa 2 lần) |
 | Pane cây điều phối | Cây ngang trái → phải: phiên điều phối → worker CLI / subagent → subagent con; mỗi thẻ có model, tài khoản, trạng thái, thời gian, chi phí ước tính và các bước (thu gọn / mở được) |
 | Mở lại / reload | Cây giữ theo hội thoại, nhật ký việc đã giao trong `$.store`, nút ▶ làm tiếp, tool `viec_da_giao` (xem mục "Mở lại / reload") |
-| Lệnh `/conductor panel \| status \| on \| off \| clear` | Mở pane, xem quota, bật/tắt, xoá cây |
+| Lệnh `/conductor panel \| status \| on \| off \| clear \| don \| update` | Mở pane, xem quota, bật/tắt, xoá cây, dọn việc xong, cập nhật |
+| Khối VIỆC CHỜ | Todo list của điều phối, câu hỏi chờ người dùng, việc gián đoạn (xem mục "Dọn việc xong và VIỆC CHỜ") |
 
 Pane:
 
@@ -46,6 +47,30 @@ TK4  ⊘ không dùng                           (không có email thì hiện TK
 Thẻ CLI hiện email tài khoản ở dòng mờ; tiêu đề chỉ có `@TK{số}` khi tài khoản không có email. Việc `review` / `tra-cuu` / `y-kien` có nhãn riêng: `CLI review · sonnet`.
 
 Mọi thẻ **thu gọn mặc định** (chỉ thấy tiêu đề và dòng `▸ n bước`); bấm `▸` / `▾` để mở từng thẻ. Hai nút nhỏ ở hàng `CONDUCTOR`: **▾ Mở hết** và **▸ Thu hết**. Trạng thái các thẻ đang mở lưu trong atom `expanded` (`lasts: "transcript"`).
+
+## Dọn việc xong và VIỆC CHỜ (0.7.0)
+
+**🧹 Dọn việc xong** (nút `clear-done` ở hàng `CONDUCTOR`, cạnh Mở hết / Thu hết; lệnh `/conductor don`): bỏ khỏi cây các nút đã xong (`✓`). Giữ nút gốc, nút đang chạy / lỗi / treo, và mọi nút cha của các nút giữ lại (không để nút con mồ côi). Cây ghi lại với `lasts: "transcript"`. Nhật ký việc (VIỆC TRƯỚC ĐÓ, `viec_da_giao`) không đụng.
+
+**VIỆC CHỜ · n** nằm trên cây, dưới khối tài khoản và VIỆC TRƯỚC ĐÓ. `n` = việc đang làm + việc chờ + câu hỏi chờ + việc gián đoạn. Bấm tiêu đề (`pending-toggle`) để thu gọn / mở; mặc định **mở** (atom `pendingClosed`, mặc định `false`). Mỗi phần chỉ hiện khi có dữ liệu; không phần nào có dữ liệu thì cả khối ẩn.
+
+```
+▾ VIỆC CHỜ · 5
+▶ Đang sửa API om-order            (đang làm, màu claude)
+○ Viết test                        (chờ)
+… 3 việc nữa                       (tối đa 8 dòng việc)
+✓ 4 việc đã xong                   (mờ)
+⚠ 1 việc gián đoạn — xem bên trên  (chi tiết + ▶ làm tiếp nằm ở VIỆC TRƯỚC ĐÓ, không lặp)
+? Dùng Postgres hay MySQL?  ✓      (vàng; bấm ✓ để tự đánh dấu xong)
+```
+
+| Phần | Nguồn |
+|---|---|
+| Todo list | Hook `tool.call` của **`TodoWrite`** (input `{ todos: [{ content, status, activeForm }] }`): chỉ khi lời gọi thành công, chỉ phiên chính (bỏ qua subagent và worker). Ghi atom `todos` (`lasts: "transcript"`). Build 2.1.347 chỉ có kiểu input cho `TodoWrite`; `TaskCreate` / `TaskUpdate` không có kiểu input nên chưa hỗ trợ |
+| Việc gián đoạn | Cùng dữ liệu với VIỆC TRƯỚC ĐÓ; VIỆC CHỜ chỉ đếm và nhắc một dòng |
+| Câu hỏi chờ | Tool `cho_tra_loi` (mô tả ngay bên dưới) |
+
+Tool `cho_tra_loi` (`them?: string[]`, `xong?: string[]`, `xoa_het?: boolean`), chỉ phiên điều phối dùng: `xoa_het` làm trước, rồi `xong` (khớp `id` `q1`, `q2`… hoặc nguyên văn, không phân biệt hoa thường), rồi `them` (bỏ câu trùng). Câu hỏi lưu trong atom `questions` (`lasts: "transcript"`, tối đa 20 câu). Trả về các câu còn mở kèm id. Quy tắc nằm trong mô tả `giao_viec` và quy tắc điều phối: hết lượt mà còn câu hỏi chờ người dùng thì gọi `cho_tra_loi them=[...]` (mỗi câu ngắn); người dùng đã trả lời hoặc câu hỏi hết hiệu lực thì gọi `cho_tra_loi xong=[id]`.
 
 ## Cập nhật plugin
 

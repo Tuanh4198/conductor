@@ -1,9 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { ConductorJob, ConductorNode, JobKind, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import type { ConductorJob, ConductorNode, ConductorQuestion, ConductorTodo, JobKind, PrioLevel, PrioMap, QuotaAccount } from '../types'
 import { BEAT_MS, KIND_LABEL, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob } from './journal.tsx'
-import { PANE, addNode, addStep, endNode, endStep, ensureMain, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
+import { PANE, addNode, addStep, clearDone, endNode, endStep, ensureMain, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
 
 type Api = EngineInterface
 
@@ -12,6 +12,12 @@ const TOOL = 'giao_viec'
 const TOOL_FULL = `mcp__${P}__${TOOL}`
 const TOOL_LIST = 'viec_da_giao'
 const TOOL_LIST_FULL = `mcp__${P}__${TOOL_LIST}`
+const TOOL_ASK = 'cho_tra_loi'
+const TOOL_ASK_FULL = `mcp__${P}__${TOOL_ASK}`
+/** Tool todo của phiên (build 2.1.347 chỉ có TodoWrite; không có kiểu input cho TaskCreate / TaskUpdate). */
+const TODO_TOOL = 'TodoWrite'
+/** Số câu hỏi chờ tối đa; quá thì bỏ câu cũ nhất (và báo trong kết quả tool). */
+const MAX_QUESTIONS = 20
 
 const enabled = atom({ plugin: 'conductor', key: 'enabled' } as const, true)
 const dirty = atom({ plugin: 'conductor', key: 'dirty' } as const, false)
@@ -20,6 +26,11 @@ const running = atom({ plugin: 'conductor', key: 'running' } as const, 0)
 // Cùng địa chỉ với atom trong tree.tsx (trình kiểm tra cần atom khai báo trong chính file dùng nó).
 const tree = atom({ plugin: 'conductor', key: 'tree' } as const, {} as Record<string, ConductorNode>, { shape: 'tree-1' })
 const accounts = atom({ plugin: 'conductor', key: 'accounts' } as const, [] as QuotaAccount[], { shape: 'accounts-1' })
+// Cùng địa chỉ với atom trong tree.tsx (đọc ở pane); ở đây là nơi ghi.
+const todos = atom({ plugin: 'conductor', key: 'todos' } as const, [] as ConductorTodo[], { shape: 'todos-1' })
+const questions = atom({ plugin: 'conductor', key: 'questions' } as const, [] as ConductorQuestion[], { shape: 'questions-1' })
+/** Số thứ tự câu hỏi đã cấp (không lùi: id q{n} không dùng lại dù câu đã đóng hay bị cắt). */
+const questionSeq = atom({ plugin: 'conductor', key: 'questionSeq' } as const, 0, { shape: 'question-seq-1' })
 const quotaAt = atom({ plugin: 'conductor', key: 'quotaAt' } as const, 0)
 const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, '')
 const quotaBusy = atom({ plugin: 'conductor', key: 'quotaBusy' } as const, false)
@@ -71,6 +82,9 @@ function readCfg(o: PluginOptions): Cfg {
 /** Quy tắc khi không giao được qua cswap: hỏi người dùng thay vì lặng lẽ dùng subagent (tốn quota tài khoản điều phối). */
 const ASK_USER = `Khi ${TOOL} báo không giao được (mọi tài khoản quá ngưỡng / đặt không dùng / cswap lỗi): HỎI NGƯỜI DÙNG bằng một câu ngắn nêu lý do và các lựa chọn (chờ đặt lại lúc HH:mm giờ Việt Nam, dùng subagent trên tài khoản điều phối, hạ mức), KHÔNG lặng lẽ chuyển sang subagent (conductor:coder / batch / reviewer / search / advisor). Ngoại lệ: người dùng đã đồng ý dùng subagent trong hội thoại này.`
 
+/** Quy tắc câu hỏi chờ người dùng (pane hiện trong khối VIỆC CHỜ để người dùng tự đánh dấu xong). */
+const QUESTION_RULE = `Khi kết thúc lượt mà còn câu hỏi chờ người dùng trả lời: gọi ${TOOL_ASK} them=[...] (mỗi câu ngắn). Khi người dùng đã trả lời / câu hỏi hết hiệu lực: gọi ${TOOL_ASK} xong=[id].`
+
 const MAIN_RULES = `# Điều phối – thực thi (plugin conductor)
 Bạn là phiên ĐIỀU PHỐI. Không tự sửa file (Edit/Write đã bị ẩn); việc của bạn: hiểu yêu cầu, chia việc, giao, kiểm tra, báo kết quả.
 - Mọi việc nặng giao bằng tool \`${TOOL}\` (Claude CLI qua cswap, chạy trên tài khoản khác nên không tốn quota tài khoản điều phối). Không tự gõ \`cswap\` / \`claude -p\` bằng Bash. Không cần người dùng nhắc. Tham số \`loai\`:
@@ -80,6 +94,7 @@ Bạn là phiên ĐIỀU PHỐI. Không tự sửa file (Edit/Write đã bị �
   · y-kien: ý kiến thứ hai cho quyết định khó / kiến trúc (chỉ đọc, mặc định opus), thay cho \`conductor:advisor\`.
 - Việc độc lập thì gọi \`${TOOL}\` song song. Worker bị ngắt vì treo thì kết quả có session_id + file đã đổi: gọi lại \`${TOOL}\` với \`tiep_phien\` và cùng \`tai_khoan\` để làm tiếp.
 - ${ASK_USER}
+- ${QUESTION_RULE}
 - Giữ phiên điều phối gọn: không tự đọc file dài, không dán nguyên báo cáo dài của worker; giao đi rồi chỉ tóm tắt kết quả cho người dùng.
 - Đã có code bị sửa thì PHẢI review bằng \`${TOOL}\` loai='review' trước khi kết thúc; phiên không kết thúc được khi chưa review.
 - Brief cho worker đầy đủ: mục tiêu, file liên quan, ràng buộc, cách kiểm tra. Worker không thấy hội thoại này.`
@@ -92,6 +107,7 @@ QUY TẮC (không cần người dùng nhắc):
 - Worker bị ngắt vì treo: gọi lại với tiep_phien = session_id và cùng tai_khoan.
 - Sau khi mở lại / reload, hoặc khi người dùng hỏi đã làm gì: gọi viec_da_giao; việc gián đoạn có session_id thì làm tiếp bằng tiep_phien.
 - ${ASK_USER}
+- ${QUESTION_RULE}
 - Giữ phiên điều phối gọn: không tự đọc file dài, chỉ tóm tắt kết quả worker.
 - Có code bị sửa thì phải review bằng tool này (loai='review') trước khi kết thúc.`
 
@@ -645,7 +661,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     if (await isWorker($)) return next(e)
-    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | clear | update' })
+    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | clear | don | update' })
     await $.tool.register({
       name: TOOL,
       description: TOOL_DESCRIPTION,
@@ -682,7 +698,21 @@ export const register: Register = (on, options) => {
       },
       isDeferred: false,
     })
-    await quiet(ensureMain($))
+    await $.tool.register({
+      name: TOOL_ASK,
+      description: `Ghi / cập nhật danh sách câu hỏi đang chờ người dùng trả lời (hiện trong khối VIỆC CHỜ của pane; người dùng cũng tự bấm ✓ để đánh dấu xong). ${QUESTION_RULE} Trả về các câu còn mở kèm id.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          them: { type: 'array', items: { type: 'string' }, description: 'Câu hỏi mới chờ người dùng trả lời (mỗi câu một câu ngắn).' },
+          xong: { type: 'array', items: { type: 'string' }, description: 'id (q1, q2…) hoặc nguyên văn các câu đã được trả lời / không còn liên quan.' },
+          xoa_het: { type: 'boolean', description: 'true: xoá mọi câu hỏi đang chờ (làm trước them / xong).' },
+        },
+        required: [],
+      },
+      isDeferred: false,
+    })
+    await quiet(ensureMain($, (await $.session.model().catch(() => '')) || undefined))
     await quiet(markStaleNodes($, liveNodes)) // cây khôi phục từ hội thoại cũ: nút còn 'run' mà không có tiến trình thì đã chết
     await syncJobs($, { cwd: e.cwd, notify: true })
     await refreshStatus($)
@@ -842,6 +872,25 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     if (e.agentId || !BASH_WRITE.test(e.command) || (await isWorker($)) || !(await read($, enabled))) return next(e)
     return { deny: `[${P}] Phiên điều phối không tự ghi/sửa file (kể cả qua Bash). Giao việc bằng tool ${TOOL} (cho_sua=true). Người dùng có thể tắt bằng /conductor off.` }
+  })
+
+  // Todo list của phiên điều phối: chép input TodoWrite vào atom `todos` khi lời gọi thành công (chỉ phiên chính, không subagent / worker).
+  on('tool.call', { tool: TODO_TOOL }, async ($, e, next) => {
+    const res = await next(e)
+    if (e.agentId || res.deny !== undefined || res.isError || (await isWorker($))) return res
+    const raw = (e as unknown as { todos?: unknown }).todos
+    if (!Array.isArray(raw)) return res
+    const list = raw
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === 'object' && typeof (x as Record<string, unknown>).content === 'string')
+      .map((x): ConductorTodo => {
+        const content = String(x.content).replace(/\s+/g, ' ').trim().slice(0, 200)
+        const activeForm = typeof x.activeForm === 'string' ? x.activeForm.replace(/\s+/g, ' ').trim().slice(0, 200) : ''
+        return { content, status: x.status === 'in_progress' || x.status === 'completed' ? x.status : 'pending', activeForm: activeForm || content }
+      })
+    // Xong hết thì xoá danh sách (như Claude Code gốc): khối VIỆC CHỜ không treo mãi; dòng "đã xong" chỉ hiện khi còn việc dở.
+    const allDone = list.length > 0 && list.every(x => x.status === 'completed')
+    await quiet(update($, todos, () => (allDone ? [] : list), { lasts: 'transcript' }))
+    return res
   })
 
   // Hết lượt của phiên chính mà còn code chưa review: tự xếp một lượt nhắc (tối đa MAX_NUDGES lần mỗi lần sửa).
@@ -1066,6 +1115,40 @@ export const register: Register = (on, options) => {
     return { result: jobsReport(jobs, now, scope) }
   })
 
+  // Câu hỏi chờ người dùng: thêm / đóng / xoá hết; trả danh sách câu còn mở kèm id.
+  on('tool.run', { tool: TOOL_ASK_FULL }, async ($, e) => {
+    if (e.agentId) return { result: `Chỉ phiên điều phối dùng ${TOOL_ASK}.` }
+    const input = e as unknown as { them?: unknown; xong?: unknown; xoa_het?: unknown }
+    // Cùng một cách chuẩn hoá cho `them` và `xong`: gộp khoảng trắng, cắt 200 ký tự, bỏ khoảng trắng đầu / cuối.
+    const norm = (s: string) => s.normalize('NFC').replace(/\s+/g, ' ').trim().slice(0, 200).trim()
+    const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map(norm).filter(Boolean) : [])
+    const key = (s: string) => s.toLowerCase()
+    const add = strings(input.them)
+    const close = new Set(strings(input.xong).map(key))
+    const now = await $.clock.now()
+    const seq0 = await read($, questionSeq)
+    let open: ConductorQuestion[] = []
+    let dropped = 0
+    let seq = seq0
+    await update($, questions, (cur): ConductorQuestion[] => {
+      let list = input.xoa_het === true ? [] : cur.filter(q => !close.has(key(q.id)) && !close.has(key(q.text)))
+      // Bộ đếm không lùi; nếu còn câu cũ có id lớn hơn (atom ghi từ nơi khác) thì đếm tiếp từ đó.
+      let next = cur.reduce((m, q) => Math.max(m, Number(/^q(\d+)$/.exec(q.id)?.[1] ?? 0)), seq0)
+      for (const text of add) {
+        if (list.some(q => key(q.text) === key(text))) continue // đã có câu y hệt
+        list = [...list, { id: `q${++next}`, text, askedAt: now }]
+      }
+      seq = next
+      dropped = Math.max(0, list.length - MAX_QUESTIONS)
+      open = list.slice(dropped)
+      return open
+    }, { lasts: 'transcript' })
+    if (seq !== seq0) await update($, questionSeq, c => Math.max(c, seq), { lasts: 'transcript' })
+    const note = dropped ? [`Đã bỏ ${dropped} câu cũ nhất vì quá ${MAX_QUESTIONS} câu.`] : []
+    if (!open.length) return { result: [...note, 'Không còn câu hỏi nào chờ người dùng trả lời.'].join('\n') }
+    return { result: [...note, `Câu hỏi còn chờ người dùng (${open.length}):`, ...open.map(q => `- ${q.id}: ${q.text}`)].join('\n') }
+  })
+
   on('command.run', { command: P }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
     if (arg === 'panel' || arg === '') {
@@ -1078,6 +1161,10 @@ export const register: Register = (on, options) => {
         return m ? { main: { ...m, steps: [], stepCount: 0 } } : {}
       }, { lasts: 'transcript' })
       return { text: 'Đã xoá cây điều phối.' }
+    }
+    if (arg === 'don') {
+      const n = await clearDone($)
+      return { text: n ? `Đã dọn ${n} việc xong khỏi cây (giữ việc đang chạy / lỗi / treo và nhánh cha của chúng).` : 'Không có việc xong nào để dọn.' }
     }
     if (arg === 'update') {
       await checkUpdate($, true)
