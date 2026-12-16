@@ -133,7 +133,8 @@ async function readAccounts($: Api): Promise<Account[]> {
   const list = await $.process.run(['cswap', 'list', '--json'], { timeoutMs: 60_000 })
   // cswap có thể in thêm dòng thông báo và thoát mã khác 0 mà vẫn có JSON: chỉ cần khối JSON đọc được.
   // Khối JSON: từ dòng đầu tiên bắt đầu bằng '{' đến '}' cuối cùng.
-  const start = list.stdout.search(/^[ \t]*\{/m)
+  let start = list.stdout.search(/^[ \t]*\{/m)
+  if (start < 0) start = list.stdout.indexOf('{') // JSON nằm sau tiền tố trên cùng một dòng, ví dụ "WARN: x {...}"
   const end = list.stdout.lastIndexOf('}')
   let raw: RawAccount[]
   try {

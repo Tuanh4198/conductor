@@ -438,7 +438,10 @@ test('thẻ CLI có dòng mờ email của tài khoản worker', async ($, on) =
   await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 2, tool_use_id: 'tu-e' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /✓ CLI · haiku@TK2/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^a@example\.com$/ })).toBeDefined() // dòng email trong thẻ CLI (hoặc dòng đầu của tài khoản)
+  // Regex chỉ khớp dòng email trong thẻ CLI (không khớp dòng tài khoản "TK2* a@example.com").
+  const mail = await ui.find({ type: 'Text', text: /^a@example\.com$/ })
+  expect(mail).toBeDefined()
+  expect(mail?.props.dimColor).toBe(true)
   await ui.unmount()
 })
 

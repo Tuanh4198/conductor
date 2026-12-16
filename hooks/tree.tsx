@@ -232,7 +232,7 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
         const color = a.status !== 'ok' ? 'error' : over ? 'warning' : undefined
         if (!a.email) {
           return (
-            <Text key={`acc-${a.number}`} color={color} wrap="truncate-end">
+            <Text key={`acc-${a.number}`} bold={a.active} color={color} wrap="truncate-end">
               {`${head}  ${body}`}
             </Text>
           )
