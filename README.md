@@ -163,7 +163,19 @@ Cấu hình (`userConfig`, sửa trong `/config` hoặc `pluginConfigs.conductor
 | `max5h` / `max7d` | `85` / `90` | Ngưỡng quota (%) không giao thêm |
 | `activePenalty` | `15` | Điểm phạt tài khoản đang đăng nhập |
 | `idleMinutes` / `hardMinutes` | `5` / `90` | Phút im lặng coi là treo / trần một worker |
-| `quotaRefreshMinutes` | `5` | Pane đọc quota cswap tối đa một lần mỗi chừng này phút; nút ↻, lúc giao việc và khi worker xong thì đọc ngay |
+| `quotaRefreshMinutes` | `15` | Quota cswap đọc tối đa một lần mỗi chừng này phút (+ lệch ngẫu nhiên ≤ 20%), dùng chung giữa các cửa sổ; xem mục "Đọc quota" |
+
+## Đọc quota (từ 0.8.2)
+
+`cswap list --json` hỏi endpoint usage cho mọi tài khoản đã cũ; nhiều cửa sổ gọi dồn thì bị 429. Plugin giữ một bản quota **dùng chung giữa các phiên** (`$.store` khoá `quotaCache`):
+
+- Bản còn mới (TTL `quotaRefreshMinutes`, mặc định 15 phút, cộng lệch ngẫu nhiên ≤ 20%) thì mọi phiên dùng lại, không gọi cswap. Mỗi lúc chỉ một phiên được gọi (khoá ghi có version, hết hạn sau 90 giây nếu phiên chết).
+- `giao_viec`, `/conductor status`, mở phiên và khi worker xong đều dùng bản chung, không ép đọc; chỉ đọc khi quá TTL và không đang lùi.
+- Nút ↻ ép đọc tối đa một lần mỗi 60 giây (tính từ lần thử gần nhất của mọi phiên) và không đọc khi đang lùi (toast giờ thử lại).
+- cswap báo lỗi / 429 / số liệu không làm mới được (`usageError`, `usageAgeSeconds` > 15 phút) thì lùi 5 → 10 → 20 → 40 → 60 phút (hoặc `usageRetryAt` của cswap nếu dài hơn, tối đa 60 phút). Trong lúc lùi pane giữ số liệu cũ và ghi `TÀI KHOẢN · … · dữ liệu cũ · thử lại HH:mm` (giờ Việt Nam). Đọc thành công thì hết lùi.
+- Số liệu cũ giữ lại khi cswap không đọc được usage (429…) chỉ dùng tới 2 giờ (`usageAt`); tài khoản đang lỗi bị cộng 20 điểm khi chọn.
+- Lần đầu một bản plugin mới nạp (so với khoá `quotaCacheVersion`), bản quota cũ (cả backoff) bị xoá và `session.start` đọc cswap đúng một lần qua khoá chung.
+- cswap tự có bộ nhớ đệm (`cache/usage.json`, phục vụ lại 180 giây, tự lùi theo Retry-After) nhưng không có chế độ "chỉ đọc cache", nên plugin không đọc file đó mà chỉ giảm số lần gọi.
 
 ## Cài đặt
 

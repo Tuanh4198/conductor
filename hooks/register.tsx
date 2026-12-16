@@ -3,7 +3,7 @@ import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
 import type { ConductorJob, ConductorNode, ConductorQuestion, ConductorTodo, JobKind, PrioLevel, PrioMap, QuotaAccount } from '../types'
 import { BEAT_MS, KIND_LABEL, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob } from './journal.tsx'
-import { PANE, addNode, addStep, clearDone, endNode, endStep, ensureMain, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
+import { PANE, addNode, addStep, clearDone, endNode, endStep, ensureMain, fmtHm, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
 
 type Api = EngineInterface
 
@@ -34,6 +34,8 @@ const questionSeq = atom({ plugin: 'conductor', key: 'questionSeq' } as const, 0
 const quotaAt = atom({ plugin: 'conductor', key: 'quotaAt' } as const, 0)
 const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, '')
 const quotaBusy = atom({ plugin: 'conductor', key: 'quotaBusy' } as const, false)
+/** Quota đang bị cswap giới hạn / lỗi: thời điểm (ms) được thử lại; 0 = không. Pane hiện "dữ liệu cũ · thử lại HH:mm". */
+const quotaRetryAt = atom({ plugin: 'conductor', key: 'quotaRetryAt' } as const, 0)
 const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
 const curVersion = atom({ plugin: 'conductor', key: 'curVersion' } as const, '')
 const latestVersion = atom({ plugin: 'conductor', key: 'latestVersion' } as const, '')
@@ -60,7 +62,7 @@ const DEFAULT_CFG: Cfg = {
   idleMs: 5 * 60_000,
   hardMs: 90 * 60_000,
   openPanel: true,
-  quotaTtlMs: 5 * 60_000,
+  quotaTtlMs: 15 * 60_000,
 }
 let CFG: Cfg = DEFAULT_CFG
 
@@ -75,7 +77,7 @@ function readCfg(o: PluginOptions): Cfg {
     idleMs: num('idleMinutes', 5) * 60_000,
     hardMs: num('hardMinutes', 90) * 60_000,
     openPanel: typeof o.openPanel === 'boolean' ? o.openPanel : DEFAULT_CFG.openPanel,
-    quotaTtlMs: Math.max(0, num('quotaRefreshMinutes', 5)) * 60_000,
+    quotaTtlMs: Math.max(0, num('quotaRefreshMinutes', 15)) * 60_000,
   }
 }
 
@@ -139,6 +141,12 @@ type RawAccount = {
   active?: boolean
   usageStatus?: string
   usage?: { fiveHour?: Usage; sevenDay?: Usage } | null
+  disabled?: boolean
+  /** cswap: lỗi lần tải usage gần nhất ('http-429', 'timeout'…) và thời điểm được thử lại (chỉ có khi usage null). */
+  usageError?: string
+  usageRetryAt?: string
+  /** cswap: tuổi (giây) của số liệu usage đang phục vụ (chỉ khi usage khác null). */
+  usageAgeSeconds?: number
 }
 type Account = QuotaAccount
 
@@ -154,7 +162,7 @@ const named = (n: number, email?: string) => `tài khoản ${n}${email ? ` (${em
  * Chỉ định `forced` thì bỏ qua mức ưu tiên (vẫn phải dùng được). Trả lý do khi không có.
  */
 function pickAccount(accounts: Account[], forced?: number, prio: PrioMap = {}): { account?: Account; why: string } {
-  const usable = accounts.filter(a => a.status === 'ok' && a.hasUsage)
+  const usable = accounts.filter(a => (a.status === 'ok' || (a.status === 'unavailable' && !!a.err)) && a.hasUsage)
   if (forced !== undefined) {
     const a = usable.find(x => x.number === forced)
     return a
@@ -174,7 +182,7 @@ function pickAccount(accounts: Account[], forced?: number, prio: PrioMap = {}): 
     .map(a => {
       const h5 = a.h5 ?? 100
       const d7 = a.d7 ?? 100
-      return { a, h5, d7, level: prio[a.number] ?? 'thuong', score: Math.max(h5, d7) + (a.active ? CFG.activePenalty : 0) }
+      return { a, h5, d7, level: prio[a.number] ?? 'thuong', score: Math.max(h5, d7) + (a.active ? CFG.activePenalty : 0) + (a.err ? ERR_PENALTY : 0) }
     })
     .filter(x => x.h5 < CFG.max5h && x.d7 < CFG.max7d)
     .sort((x, y) => TIER[x.level] - TIER[y.level] || x.score - y.score)
@@ -224,53 +232,243 @@ async function readAccounts($: Api): Promise<Account[]> {
     if (d7 !== undefined) out.d7 = d7
     if (a.usage?.fiveHour?.resetsAt) out.h5Reset = a.usage.fiveHour.resetsAt
     if (a.usage?.sevenDay?.resetsAt) out.d7Reset = a.usage.sevenDay.resetsAt
+    // Dấu hiệu cswap không làm mới được usage: chỉ hàng 'unavailable' có usageError (429 / timeout…), hoặc có usage nhưng quá cũ.
+    // Hàng cần đăng nhập lại / api_key… (usage null) không tính: lastGoodAgeSeconds của chúng luôn lớn.
+    if (a.disabled) out.disabled = true
+    else {
+      if (out.status === 'unavailable' && typeof a.usageError === 'string' && a.usageError) out.err = a.usageError
+      else if (a.usage && typeof a.usageAgeSeconds === 'number' && a.usageAgeSeconds > STALE_AGE_S) out.err = 'stale'
+      if (a.usage && typeof a.usageAgeSeconds === 'number') out.ageS = a.usageAgeSeconds
+      const retry = a.usageRetryAt ? Date.parse(a.usageRetryAt) : NaN
+      if (out.err && Number.isFinite(retry)) out.retryAt = retry
+    }
     return out
   })
 }
 
-/** Lần chạy cswap đang diễn ra (chỉ đặt khi thật sự chạy): hai lần đọc không bao giờ chạy cswap cùng lúc. Giá trị: lỗi ('' nếu không lỗi). */
+// ---- Quota dùng chung giữa các phiên ($.store 'quotaCache') ----
+// Mỗi cửa sổ Claude Code nạp module riêng; nếu mỗi nơi tự gọi `cswap list --json` thì endpoint usage trả 429.
+// cswap tự có bộ nhớ đệm (cache/usage.json, phục vụ lại 180 giây, tự lùi khi 429) nhưng vẫn gọi API cho mọi tài khoản đã cũ,
+// nên plugin thêm một lớp: một bản đọc chung, một khoá chung (mỗi lúc chỉ một phiên gọi), lùi theo cấp số nhân khi lỗi / 429.
+
+const QUOTA_KEY = 'quotaCache'
+/** Khoá đọc: quá hạn này (phiên chết giữa chừng) thì phiên khác được đọc. Lớn hơn timeout của `cswap list` (60 giây). */
+const LOCK_MS = 90_000
+/** Nút ↻ chỉ ép đọc tối đa một lần mỗi chừng này (tính từ lần thử gần nhất của bất kỳ phiên nào). */
+const FORCE_GAP_MS = 60_000
+const BACKOFF_BASE_MS = 5 * 60_000
+const BACKOFF_CAP_MS = 60 * 60_000
+/** Số liệu usage cũ hơn mức này sau khi vừa gọi cswap = cswap không làm mới được (429 / backoff): tính là lỗi. (cswap tự giãn lịch tới ~10 phút.) */
+const STALE_AGE_S = 900
+/** Số liệu cũ giữ lại khi cswap không đọc được usage chỉ dùng tới mức này (2 giờ). */
+const USAGE_KEEP_MS = 2 * 3_600_000
+/** Điểm phạt khi chọn tài khoản có số liệu cũ / đang lỗi usage. */
+const ERR_PENALTY = 20
+/** Lệch ngẫu nhiên 0–20% theo từng module: các cửa sổ mở cùng lúc không đọc cùng lúc. */
+const JITTER = 1 + Math.random() * 0.2
+
+type QuotaCache = {
+  /** Lần cswap trả danh sách gần nhất (ms). */
+  at: number
+  accounts: Account[]
+  /** Chưa tới mốc này thì không gọi cswap (kể cả bấm ↻). */
+  backoffUntil: number
+  failCount: number
+  /** Đang có phiên đọc, tới mốc này thì hết hiệu lực. */
+  lockUntil: number
+  /** Lần thử gần nhất (thành công hay không), để giới hạn ↻. */
+  tryAt: number
+  err: string
+}
+const EMPTY_QUOTA: QuotaCache = { at: 0, accounts: [], backoffUntil: 0, failCount: 0, lockUntil: 0, tryAt: 0, err: '' }
+
+function parseQuota(raw: unknown): QuotaCache {
+  if (!raw || typeof raw !== 'object') return EMPTY_QUOTA
+  const o = raw as Record<string, unknown>
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  return {
+    at: n(o.at),
+    accounts: Array.isArray(o.accounts) ? (o.accounts as Account[]) : [],
+    backoffUntil: n(o.backoffUntil),
+    failCount: n(o.failCount),
+    lockUntil: n(o.lockUntil),
+    tryAt: n(o.tryAt),
+    err: typeof o.err === 'string' ? o.err : '',
+  }
+}
+
+/** Dự phòng khi `$.store` không dùng được: chỉ chia sẻ trong module này (không có khoá giữa các phiên). */
+let memQuota: { cache: QuotaCache; version: number } = { cache: EMPTY_QUOTA, version: 0 }
+
+async function loadQuota($: Api): Promise<{ cache: QuotaCache; version: number }> {
+  try {
+    const held = await $.store.get(QUOTA_KEY, { isVersioned: true })
+    return { cache: parseQuota(held?.value), version: typeof held?.version === 'number' ? held.version : 0 }
+  } catch {
+    return memQuota
+  }
+}
+
+/** Đọc – sửa – ghi có điều kiện theo version (tối đa 5 lần). `change` trả undefined = không ghi. Trả bản đã ghi, hoặc undefined. */
+async function mutateQuota($: Api, change: (c: QuotaCache) => QuotaCache | undefined): Promise<QuotaCache | undefined> {
+  for (let i = 0; i < 5; i++) {
+    const held = await loadQuota($)
+    const next = change(held.cache)
+    if (!next) return undefined
+    try {
+      const res = await $.store.set(QUOTA_KEY, next, { ifVersion: held.version })
+      if (!res || res.isSet !== false) return next
+    } catch {
+      memQuota = { cache: next, version: memQuota.version + 1 }
+      return next
+    }
+  }
+  return undefined
+}
+
+/** Đưa bản đọc chung vào atom để pane vẽ (pane các phiên khác theo kịp ở nhịp mỗi phút). Chưa đọc lần nào thì không đè. */
+async function applyQuota($: Api, c: QuotaCache, now: number): Promise<void> {
+  if (c.at > 0 || c.accounts.length) {
+    const same = (cur: Account[]) => JSON.stringify(cur) === JSON.stringify(c.accounts)
+    await update($, accounts, cur => (same(cur) ? cur : c.accounts))
+    await update($, quotaAt, () => c.at)
+  }
+  await update($, quotaErr, () => c.err)
+  await update($, quotaRetryAt, () => (c.backoffUntil > now ? c.backoffUntil : 0))
+}
+
+/** Có nên đọc cswap lúc này không (kiểm lại trong khoá ghi, nên là hàm thuần). */
+function wantRead(c: QuotaCache, now: number, force: boolean): boolean {
+  if (c.lockUntil > now || c.backoffUntil > now) return false
+  if (force) return !(c.tryAt <= now && now - c.tryAt < FORCE_GAP_MS) // đồng hồ lùi (tryAt > now) thì cho đọc
+  if (c.failCount > 0) return true // lần đọc trước lỗi: hết thời gian lùi là thử lại ngay, không đợi thêm TTL
+  return !(c.at > 0 && now >= c.at && now - c.at < CFG.quotaTtlMs * JITTER)
+}
+
+function notify($: Api, text: string): void {
+  try {
+    void Promise.resolve($.ui.toast(text)).catch(() => undefined)
+  } catch {
+    /* không có giao diện */
+  }
+}
+
+const QUOTA_VER_KEY = 'quotaCacheVersion'
+
+/**
+ * Lần đầu một bản plugin MỚI nạp (so bản đang cài với khoá `quotaCacheVersion`): bỏ backoff / failCount / lỗi của bản trước và đặt at=0 (giữ danh sách tài khoản)
+ * rồi ghi phiên bản (chỉ khi bản đang cài MỚI HƠN bản đã ghi). Phiên thắng lần ghi có version là phiên duy nhất xoá; ngay sau đó `refreshAccounts` đọc một lần qua khoá chung.
+ * Không bao giờ throw; không đọc được bản đang cài hoặc store thì bỏ qua.
+ */
+async function resetQuotaOnNewVersion($: Api): Promise<void> {
+  try {
+    const cur = versionOf(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`))
+    if (!cur) return
+    const held = await $.store.get(QUOTA_VER_KEY, { isVersioned: true })
+    const stored = typeof held?.value === 'string' ? semverOf(held.value) : ''
+    if (stored && !isNewer(cur, stored)) return // cùng bản hoặc cũ hơn bản đã ghi: hai bản chạy song song không xoá qua lại
+    const res = await $.store.set(QUOTA_VER_KEY, cur, { ifVersion: typeof held?.version === 'number' ? held.version : 0 })
+    if (res && res.isSet === false) return // phiên khác vừa xử lý
+    // Giữ accounts (giao_viec vẫn có số để dùng khi cswap đang 429 / phiên khác giữ khoá); chỉ bỏ lùi / lỗi và đặt at=0 để đọc lại.
+    // Gắn usageAt (từ `at` cũ) cho hàng chưa có, vì at về 0 thì không còn mốc để tính tuổi số liệu.
+    await mutateQuota($, c => ({ ...c, accounts: c.accounts.map(a => (a.usageAt === undefined && a.hasUsage ? { ...a, usageAt: c.at } : a)), at: 0, backoffUntil: 0, failCount: 0, tryAt: 0, err: '' }))
+  } catch {
+    /* giữ bản quota hiện có */
+  }
+}
+
+/** Lần chạy cswap đang diễn ra trong module này: hai lần đọc không bao giờ chạy cswap cùng lúc. Giá trị: lỗi ('' nếu không lỗi). */
 let reading: Promise<string> | undefined
 
-async function doRead($: Api): Promise<string> {
+async function doRead($: Api, now: number): Promise<string> {
   await update($, quotaBusy, () => true)
   try {
-    const now = await $.clock.now().catch(() => 0)
-    const list = await readAccounts($)
-    await update($, accounts, () => list)
-    if (now > 0) await update($, quotaAt, () => now) // không đọc được đồng hồ thì không ghi mốc giả
-    await update($, quotaErr, () => '')
-    return ''
-  } catch (err) {
-    const msg = String(err).slice(0, 200)
-    await update($, quotaErr, () => msg)
-    return msg
+    let list: Account[] | undefined
+    let err = ''
+    try {
+      list = await readAccounts($)
+    } catch (e) {
+      err = String(e).slice(0, 200)
+    }
+    const end = (await $.clock.now().catch(() => 0)) || now
+    // Chỉ lùi khi lệnh lỗi, hoặc MỌI tài khoản dùng được (không tắt, không cần đăng nhập lại) đều lỗi usage; một tài khoản lỗi lẻ vẫn tính là đọc thành công.
+    const usable = (list ?? []).filter(a => !a.disabled && (a.status === 'ok' || a.status === 'unavailable'))
+    const failed = !!err || (usable.length > 0 && usable.every(a => a.err))
+    const retryAt = Math.max(0, ...(list ?? []).map(a => a.retryAt ?? 0))
+    const written = await mutateQuota($, c => {
+      const failCount = failed ? c.failCount + 1 : 0
+      let wait = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** Math.min(failCount - 1, 10)) // 5 → 10 → 20 → 40 → 60 phút
+      if (retryAt > end) wait = Math.min(BACKOFF_CAP_MS, Math.max(wait, retryAt - end)) // tôn trọng Retry-After của cswap
+      // Hàng không đọc được usage (429…) mà bản trước còn số liệu thì giữ RIÊNG phần số liệu cũ (h5, d7, mốc đặt lại, usageAt); active / status / disabled / err / retryAt lấy từ hàng mới.
+      // Số liệu cũ hơn 2 giờ thì bỏ (hasUsage=false): không giao việc theo số của nhiều giờ trước.
+      const merged = list?.map(a => {
+        const { ageS, ...row } = a
+        if (row.hasUsage) return { ...row, usageAt: end - (ageS ?? 0) * 1000 }
+        const old = row.err ? c.accounts.find(x => x.number === row.number) : undefined
+        const oldAt = old?.usageAt ?? c.at
+        if (!old?.hasUsage || !(end - oldAt <= USAGE_KEEP_MS)) return row
+        const keep: Partial<Account> = { hasUsage: true, usageAt: oldAt }
+        for (const k of ['h5', 'd7', 'h5Reset', 'd7Reset'] as const) if (old[k] !== undefined) Object.assign(keep, { [k]: old[k] })
+        return { ...row, ...keep }
+      })
+      return {
+        ...c,
+        accounts: merged ?? c.accounts,
+        at: list && (!failed || c.at === 0) ? end : c.at, // lần lỗi không làm mới mốc "cập nhật" (số liệu vẫn là bản cũ)
+        failCount,
+        backoffUntil: failed ? end + wait : 0,
+        lockUntil: 0,
+        err,
+      }
+    })
+    if (written) await applyQuota($, written, end)
+    else if (err) await update($, quotaErr, () => err)
+    return err
   } finally {
     await update($, quotaBusy, () => false)
   }
 }
 
 /**
- * Đọc quota vào atom. Không ép (force=false) thì bỏ qua khi lần đọc thành công gần nhất còn trong TTL;
- * ép thì luôn có một lần đọc mới (chờ lần đang chạy nếu có, vì nó cũng mới).
- * Lỗi chỉ ghi vào quotaErr, dữ liệu cũ giữ nguyên. Không bao giờ throw; trả lỗi ('' nếu không lỗi).
+ * Cập nhật quota vào atom, dùng chung giữa các phiên: còn mới (TTL + lệch ngẫu nhiên), đang lùi vì lỗi / 429, hoặc phiên khác đang đọc thì dùng bản chung, không gọi cswap.
+ * Chỉ `force` (nút ↻) mới đọc sớm hơn TTL: tối đa một lần mỗi 60 giây và không khi đang lùi (toast giờ thử lại).
+ * Lỗi / 429 thì lùi 5 → 10 → 20 … tối đa 60 phút (hoặc Retry-After của cswap nếu dài hơn), dữ liệu cũ giữ nguyên.
+ * Không bao giờ throw; trả lỗi ('' nếu không lỗi; còn dữ liệu cũ dùng được thì cũng ''), chỉ trả lỗi khi chưa có số liệu nào.
  */
 async function refreshAccounts($: Api, force = false): Promise<string> {
   try {
-    if (!force) {
-      const now = await $.clock.now().catch(() => 0)
-      const at = await read($, quotaAt)
-      if (at > 0 && now >= at && now - at < CFG.quotaTtlMs) return '' // đồng hồ lùi (now < at) thì đọc lại
-    }
+    const now = await $.clock.now().catch(() => 0)
+    const held = await loadQuota($)
+    const c = held.cache
+    await applyQuota($, c, now)
+    const noData = c.accounts.length === 0
     if (reading) return await reading
+    if (now > 0 && c.backoffUntil > now) {
+      if (force) notify($, `Quota đang bị giới hạn, thử lại sau ${fmtHm(c.backoffUntil)}.`)
+      return noData ? `cswap đang bị giới hạn, thử lại sau ${fmtHm(c.backoffUntil)}${c.err ? ` (${c.err})` : ''}` : ''
+    }
+    if (now > 0 && !wantRead(c, now, force)) {
+      if (force && c.lockUntil <= now) notify($, 'Vừa đọc quota cách đây chưa tới 60 giây, thử lại sau.')
+      if (noData && c.lockUntil > now) return 'phiên khác đang đọc quota, thử lại sau ít giây'
+      return ''
+    }
+    // Giành khoá đọc (một lần ghi có version): thua thì phiên khác đang đọc, dùng bản chung.
+    const won = now > 0 ? await mutateQuota($, cur => (wantRead(cur, now, force) ? { ...cur, lockUntil: now + LOCK_MS, tryAt: now } : undefined)) : EMPTY_QUOTA
+    if (!won) {
+      await applyQuota($, (await loadQuota($)).cache, now)
+      return noData ? 'phiên khác đang đọc quota, thử lại sau ít giây' : ''
+    }
     const run = (async () => {
       try {
-        return await doRead($)
+        return await doRead($, now)
       } finally {
         reading = undefined
       }
     })()
     reading = run
-    return await run
+    const err = await run
+    // Có số liệu cũ dùng được thì lỗi chỉ hiện ở pane, không chặn giao việc.
+    return err && (await read($, accounts)).length ? '' : err
   } catch (err) {
     return String(err).slice(0, 200)
   }
@@ -841,7 +1039,8 @@ export const register: Register = (on, options) => {
     await quiet(markStaleNodes($, liveNodes)) // cây khôi phục từ hội thoại cũ: nút còn 'run' mà không có tiến trình thì đã chết
     await syncJobs($, { cwd: e.cwd, notify: true })
     await refreshStatus($)
-    void refreshAccounts($, true)
+    await resetQuotaOnNewVersion($)
+    void refreshAccounts($)
     reloadWarnAt = 0
     // `running` có thể kẹt > 0 (đóng / reload cửa sổ khi worker chạy thì `finally` không chạy): module mới chỉ tin vào các việc thật sự đang chạy ở đây.
     await quiet(update($, running, () => countedJobs.size))
@@ -1084,7 +1283,7 @@ export const register: Register = (on, options) => {
     // Làm tiếp phiên cũ thì phiên đó đã có lời dặn gốc: chỉ gửi chỉ dẫn làm tiếp.
     const prompt = prefix && !input.tiep_phien ? `${prefix}\n\n${loai === 'review' ? 'Ghi chú của điều phối:\n' : ''}${input.viec}` : input.viec
 
-    const err = await refreshAccounts($, true)
+    const err = await refreshAccounts($) // dùng bản quota chung; chỉ đọc khi quá TTL và không đang lùi
     if (err) {
       await release()
       return text(`Không giao được: không đọc được quota từ cswap (${err}). KHÔNG tự chuyển sang subagent: hỏi người dùng (lý do, thử lại sau, hoặc dùng subagent trên tài khoản điều phối) trừ khi họ đã đồng ý trong hội thoại này.`)
@@ -1234,7 +1433,7 @@ export const register: Register = (on, options) => {
         )
       }
       await refreshStatus($)
-      void refreshAccounts($, true) // quota đã đổi sau việc vừa xong; không chờ
+      void refreshAccounts($) // dùng bản chung (chỉ đọc khi quá TTL); không ép, không chờ
       await update($, tick, n => n + 1) // pane đọc nhật ký từ store (không tự báo vẽ lại)
     }
   })
@@ -1328,20 +1527,22 @@ export const register: Register = (on, options) => {
       return { text: `Điều phối: ${arg === 'on' ? 'BẬT' : 'TẮT'}. Danh sách tool của phiên chính đổi từ phiên/nén context kế tiếp.` }
     }
     const [en, d, n] = [await read($, enabled), await read($, dirty), await read($, running)]
-    const err = await refreshAccounts($, true)
+    const err = await refreshAccounts($)
     const prio = await readPrio($)
     const levelText = (num: number) => (prio[num] === 'uu-tien' ? ' · ưu tiên' : prio[num] === 'khong-dung' ? ' · không dùng' : '')
     let quota = (await read($, accounts))
       .map(
         a =>
           `- ${named(a.number, a.email).replace(/^t/, 'T')}${a.active ? ' · đang đăng nhập' : ''}${levelText(a.number)}: ${
-            a.status === 'ok' && a.hasUsage
+            (a.status === 'ok' || a.status === 'unavailable') && a.hasUsage
               ? `5 giờ ${a.h5 ?? '?'}%, 7 ngày ${a.d7 ?? '?'}%`
               : `không dùng được (${a.status})`
           }`,
       )
       .join('\n')
     if (err) quota = `Không đọc được cswap: ${err}${quota ? `\n(số liệu cũ)\n${quota}` : ''}`
+    const retryAt = await read($, quotaRetryAt)
+    if (retryAt > (await $.clock.now().catch(() => 0))) quota += `${quota ? '\n' : ''}(dữ liệu cũ · thử lại ${fmtHm(retryAt)})`
     return { text: `Điều phối: ${en ? 'BẬT' : 'TẮT'} · chưa review: ${d ? 'có' : 'không'} · việc cswap đang chạy: ${n}\n${quota}` }
   })
 }

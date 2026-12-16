@@ -34,6 +34,7 @@ export const accounts = atom({ plugin: 'conductor', key: 'accounts' } as const, 
 export const quotaAt = atom({ plugin: 'conductor', key: 'quotaAt' } as const, 0)
 export const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, '')
 export const quotaBusy = atom({ plugin: 'conductor', key: 'quotaBusy' } as const, false)
+export const quotaRetryAt = atom({ plugin: 'conductor', key: 'quotaRetryAt' } as const, 0)
 export const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
 
 /** Khoá `$.store` giữ mức ưu tiên tài khoản (bền qua các phiên). */
@@ -236,6 +237,13 @@ function fmtReset(iso: string | undefined, now: number): string {
   return ms - now > 24 * 3_600_000 ? `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)} ${hm}` : hm
 }
 
+/** Giờ Việt Nam (UTC+7) của một mốc ms: HH:mm. */
+export function fmtHm(ms: number): string {
+  const d = new Date(ms + 7 * 3_600_000)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`
+}
+
 const left = (pct: number | undefined) => (pct == null ? '?' : String(Math.max(0, Math.round(100 - pct))))
 
 /**
@@ -313,6 +321,7 @@ export async function renderPane(
   const at = await read($, quotaAt)
   const qErr = await read($, quotaErr)
   const busy = await read($, quotaBusy)
+  const retryAt = await read($, quotaRetryAt)
   const prio = await readPrio($)
   const hideEmail = await readHideEmail($)
   /** Surface cắt được lớp `absolute` theo `overflow="hidden"` (đã thấy đúng trên terminal, desktop). */
@@ -527,7 +536,7 @@ export async function renderPane(
       </Box>
       <Box flexDirection="row" flexShrink={0} marginTop={1}>
         <Text dimColor wrap="truncate-end">
-          {`TÀI KHOẢN · ${busy ? 'đang đọc…' : at > 0 ? `cập nhật ${Math.max(0, Math.floor((now - at) / 60_000))}' trước` : 'chưa đọc'} `}
+          {`TÀI KHOẢN · ${busy ? 'đang đọc…' : at > 0 ? `cập nhật ${Math.max(0, Math.floor((now - at) / 60_000))}' trước` : 'chưa đọc'}${retryAt > now ? ` · dữ liệu cũ · thử lại ${fmtHm(retryAt)}` : ''} `}
         </Text>
         <Button key="quota-refresh" plain onPress={quotaOpts.onRefresh}>
           <Text color="suggestion">↻</Text>
@@ -541,12 +550,12 @@ export async function renderPane(
           const level = prio[a.number] ?? 'thuong'
           const pct = (v: number | undefined) => `${left(v).padStart(3)}%`
           const body =
-            a.status === 'ok'
+            a.status === 'ok' || (a.status === 'unavailable' && a.hasUsage)
               ? `5h còn ${pct(a.h5)} · 7d còn ${pct(a.d7)}${a.h5Reset ? `  ↻${fmtReset(a.h5Reset, now)}` : ''}`
               : a.status === 'relogin_required'
                 ? 'cần đăng nhập lại'
                 : a.status
-          const color = a.status !== 'ok' ? 'error' : over ? 'warning' : undefined
+          const color = a.status !== 'ok' && !(a.status === 'unavailable' && a.hasUsage) ? 'error' : over || a.err ? 'warning' : undefined
           // Dòng 1: tên (email / TK{n}; đậm nếu đang đăng nhập) | huy hiệu | nút mức ưu tiên; dòng 2: quota, thụt 2.
           return (
             <Box key={`acc-${a.number}`} flexDirection="column" flexShrink={0}>

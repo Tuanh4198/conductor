@@ -416,9 +416,9 @@ test('đọc không ép: trong TTL không gọi cswap lại, quá TTL thì gọi
   await startSession($)
   await clock.settle()
   expect(st.reads).toBe(1) // session.start đọc ép
-  await clock.advance(60_000 * 4) // 4 lần hẹn giờ mỗi phút, còn trong TTL 5 phút
+  await clock.advance(60_000 * 14) // 14 lần hẹn giờ mỗi phút, còn trong TTL 15 phút
   expect(st.reads).toBe(1)
-  await clock.advance(60_000 * 2) // phút thứ 6: quá TTL
+  await clock.advance(60_000 * 5) // phút thứ 19: quá TTL kể cả lệch ngẫu nhiên tối đa 20% (18 phút)
   expect(st.reads).toBe(2)
 })
 
@@ -429,6 +429,7 @@ test('nút ↻ ép đọc ngay dù còn trong TTL', async ($, on) => {
   await status($)
   expect(st.reads).toBe(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await clock.advance(61_000) // ↻ ép tối đa một lần mỗi 60 giây
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(st.reads).toBe(2)
@@ -444,9 +445,9 @@ test('ép đọc khi lần đọc không ép đang bị TTL bỏ qua: cswap vẫ
   await clock.settle()
   expect(st.reads).toBe(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const advancing = clock.advance(60_000) // hẹn giờ phút gọi đọc không ép (còn trong TTL → bỏ qua)
+  await clock.advance(61_000) // hẹn giờ phút gọi đọc không ép (còn trong TTL → bỏ qua)
+  expect(st.reads).toBe(1)
   await ui.press({ key: 'quota-refresh' })
-  await advancing
   await clock.settle()
   expect(st.reads).toBe(2)
   await ui.unmount()
@@ -459,6 +460,7 @@ test('JSON hợp lệ nhưng không có accounts: ghi quotaErr, giữ dữ liệ
   await status($)
   st.list = 'thông báo lạ\n{"error":"boom"}\n'
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await clock.advance(61_000)
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota: .*accounts/ })).toBeDefined()
@@ -632,11 +634,308 @@ test('cswap lỗi: giữ dữ liệu cũ và hiện dòng lỗi', async ($, on) 
   await status($)
   st.fail = true
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await clock.advance(61_000)
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota: .*cswap hỏng/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^\s+5h còn\s+60%/ })).toBeDefined() // số liệu cũ vẫn còn
   await ui.unmount()
+})
+
+// ---- Quota dùng chung giữa các phiên: bản chung trong $.store, khoá đọc, lùi khi 429 ----
+
+/** Bản quota chung do một phiên khác đã ghi vào `$.store` (khoá quotaCache). */
+const sharedQuota = (o: Record<string, unknown> = {}) => ({
+  quotaCache: {
+    at: T0 - 60_000,
+    accounts: [
+      { number: 2, active: true, email: 'a@example.com', status: 'ok', hasUsage: true, h5: 30, d7: 10 },
+      { number: 3, active: false, status: 'ok', hasUsage: true, h5: 5, d7: 5 },
+    ],
+    backoffUntil: 0,
+    failCount: 0,
+    lockUntil: 0,
+    tryAt: T0 - 60_000,
+    err: '',
+    ...o,
+  },
+})
+/** Danh sách cswap mà usage bị 429 (không đọc được, kèm Retry-After nếu có). */
+const RATE_LIMITED = (retryAt?: number) =>
+  JSON.stringify({
+    schemaVersion: 1,
+    accounts: [
+      { number: 2, email: 'a@example.com', active: true, usageStatus: 'ok', usageAgeSeconds: 2000, usage: { fiveHour: { pct: 30 }, sevenDay: { pct: 10 } } },
+      { number: 3, active: false, usageStatus: 'unavailable', usage: null, usageError: 'http-429', ...(retryAt ? { usageRetryAt: new Date(retryAt).toISOString() } : {}) },
+    ],
+  })
+/** Đếm toast. */
+function toastsOf(on: On) {
+  const toasts: string[] = []
+  on('ui.toast', (_$, e) => (toasts.push(e.text), { value: undefined }))
+  return toasts
+}
+
+test('bản quota chung còn mới (phiên khác vừa đọc): session.start không gọi cswap, pane vẽ từ bản chung', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  presetStore = sharedQuota()
+  const st = countingCswap(on, ACCOUNTS({ h5: 90, d7: 90 }))
+  stubSession(on)
+  await startSession($)
+  await clock.advance(60_000 * 3) // vài nhịp hẹn giờ mỗi phút, vẫn trong TTL
+  expect(st.reads).toBe(0)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /TÀI KHOẢN · cập nhật 4' trước/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn\s+70% · 7d còn\s+90%$/ })).toBeDefined() // số của bản chung, không phải của cswap
+  await ui.unmount()
+})
+
+test('một phiên khác đang giữ khoá đọc: không gọi cswap; khoá hết hạn (phiên chết) thì đọc', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  presetStore = { quotaCache: { ...sharedQuota().quotaCache, at: 0, accounts: [], lockUntil: T0 + 90_000 } }
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubSession(on)
+  await startSession($)
+  await clock.advance(60_000)
+  expect(st.reads).toBe(0)
+  await clock.advance(60_000 * 2) // quá 90 giây
+  expect(st.reads).toBe(1)
+})
+
+test('cswap báo 429: lùi 5 → 10 → 20 phút, hiện "dữ liệu cũ · thử lại HH:mm", dữ liệu cũ vẫn còn', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, RATE_LIMITED())
+  const toasts = toastsOf(on)
+  stubSession(on)
+  await startSession($)
+  await clock.settle()
+  expect(st.reads).toBe(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // T0 = 17:00 giờ VN; lùi 5 phút → thử lại 17:05.
+  expect(await ui.find({ type: 'Text', text: /TÀI KHOẢN · .*dữ liệu cũ · thử lại 17:05/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn\s+70% · 7d còn\s+90%$/ })).toBeDefined()
+  await clock.advance(60_000 * 4)
+  expect(st.reads).toBe(1) // còn trong thời gian lùi
+  await clock.advance(60_000 * 2) // 17:06: đã hết lùi 5 phút
+  expect(st.reads).toBe(2) // lỗi lần hai: lùi 10 phút (tới 17:15)
+  expect(await ui.find({ type: 'Text', text: /thử lại 17:15/ })).toBeDefined()
+  await clock.advance(60_000 * 8)
+  expect(st.reads).toBe(2) // 17:14
+  await clock.advance(60_000 * 2)
+  expect(st.reads).toBe(3) // lỗi lần ba: lùi 20 phút (tới 17:35)
+  expect(await ui.find({ type: 'Text', text: /thử lại 17:35/ })).toBeDefined()
+  void toasts
+  // Hết 429: lần đọc kế tiếp thành công thì dấu "dữ liệu cũ" biến mất.
+  st.list = ACCOUNTS({ h5: 10, d7: 10 })
+  await clock.advance(60_000 * 21)
+  expect(st.reads).toBe(4)
+  expect(await ui.find({ type: 'Text', text: /dữ liệu cũ/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('một tài khoản cần đăng nhập lại (lastGoodAgeSeconds lớn) cạnh tài khoản tốt: không lùi, mốc cập nhật được làm mới', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const list = JSON.stringify({
+    accounts: [
+      { number: 2, email: 'a@example.com', active: true, usageStatus: 'ok', usageAgeSeconds: 3, usage: { fiveHour: { pct: 30 }, sevenDay: { pct: 10 } } },
+      { number: 4, active: false, usageStatus: 'relogin_required', usage: null, lastGoodAgeSeconds: 5000 },
+    ],
+  })
+  const st = countingCswap(on, list)
+  stubSession(on)
+  await startSession($)
+  await clock.settle()
+  expect(st.reads).toBe(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /dữ liệu cũ/ })).toBeUndefined()
+  await clock.advance(60_000 * 19) // quá TTL (kể cả jitter): đọc lại ngay, không bị lùi
+  expect(st.reads).toBe(2)
+  expect(await ui.find({ type: 'Text', text: /TÀI KHOẢN · cập nhật [0-4]' trước/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('mọi tài khoản dùng được đều http-429: lùi', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const list = JSON.stringify({
+    accounts: [
+      { number: 2, active: true, usageStatus: 'unavailable', usage: null, usageError: 'http-429' },
+      { number: 3, active: false, usageStatus: 'unavailable', usage: null, usageError: 'http-429' },
+      { number: 4, active: false, usageStatus: 'relogin_required', usage: null, lastGoodAgeSeconds: 5000 },
+    ],
+  })
+  const st = countingCswap(on, list)
+  stubSession(on)
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /dữ liệu cũ · thử lại 17:05/ })).toBeDefined()
+  await clock.advance(60_000 * 4)
+  expect(st.reads).toBe(1)
+  await ui.unmount()
+})
+
+test('429: số liệu cũ giữ lại tối đa 2 giờ (usageAt), quá thì bỏ; status lấy từ hàng mới', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const old = (h: number) => ({ number: 2, active: true, email: 'a@example.com', status: 'ok', hasUsage: true, h5: 30, d7: 10, usageAt: T0 - h * 3_600_000 })
+  presetStore = sharedQuota({ at: T0 - 3 * 3_600_000, tryAt: T0 - 3 * 3_600_000, accounts: [old(1), { ...old(3), number: 3, active: false }] })
+  const list = JSON.stringify({
+    accounts: [2, 3].map(n => ({ number: n, email: n === 2 ? 'a@example.com' : undefined, active: n === 2, usageStatus: 'unavailable', usage: null, usageError: 'http-429' })),
+  })
+  countingCswap(on, list)
+  const t = textOf({ result: ((await status($)) as { text: string }).text })
+  expect(t).toMatch(/Tài khoản 2 .*đang đăng nhập: 5 giờ 30%, 7 ngày 10%/) // 1 giờ trước: còn dùng
+  expect(t).toMatch(/Tài khoản 3: không dùng được \(unavailable\)/) // 3 giờ trước: bỏ
+  void clock
+})
+
+test('bản plugin mới nạp lần đầu: xoá bản quota cũ (cả backoff) và đọc cswap một lần; cùng bản thì không đọc', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  // Bản cũ còn mới và đang lùi: nếu không xoá thì không có lần đọc nào.
+  presetStore = { ...sharedQuota({ failCount: 3, backoffUntil: T0 + 3_600_000 }), quotaCacheVersion: '0.8.1' }
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  on('fs.read', () => ({ value: JSON.stringify({ name: 'conductor', version: '0.8.2' }) }) as never)
+  stubSession(on)
+  await startSession($)
+  await clock.settle()
+  expect(st.reads).toBe(1)
+  await startSession($) // cùng bản: dùng bản vừa đọc, không đọc nữa
+  await clock.settle()
+  expect(st.reads).toBe(1)
+})
+
+test('bản mới nạp lần đầu mà cswap 429: giữ số liệu cũ nên giao_viec vẫn chọn được tài khoản', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  presetStore = { ...sharedQuota({ failCount: 3, backoffUntil: T0 + 3_600_000 }), quotaCacheVersion: '0.8.1' }
+  const { st, spawned } = countingWorker(on, RATE_LIMITED())
+  on('fs.read', () => ({ value: JSON.stringify({ name: 'conductor', version: '0.8.2' }) }) as never)
+  stubSession(on)
+  await startSession($)
+  await clock.settle()
+  expect(st.reads).toBe(1) // đã đọc lại một lần, gặp 429
+  const r = await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
+  expect(textOf(r)).toContain('OK')
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3']) // số của bản chung (TK3 ít dùng) còn dùng được
+  expect(st.reads).toBe(1)
+})
+
+test('bản đang cài cũ hơn bản đã ghi (hai bản chạy song song): không xoá backoff', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  presetStore = { ...sharedQuota({ failCount: 3, backoffUntil: T0 + 3_600_000 }), quotaCacheVersion: '0.9.0' }
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  on('fs.read', () => ({ value: JSON.stringify({ name: 'conductor', version: '0.8.2' }) }) as never)
+  stubSession(on)
+  await startSession($)
+  await clock.settle()
+  expect(st.reads).toBe(0)
+})
+
+test('cùng bản plugin: bản quota cũ còn mới / đang lùi thì session.start không đọc', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  presetStore = { ...sharedQuota({ failCount: 3, backoffUntil: T0 + 3_600_000 }), quotaCacheVersion: '0.8.2' }
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  on('fs.read', () => ({ value: JSON.stringify({ name: 'conductor', version: '0.8.2' }) }) as never)
+  stubSession(on)
+  await startSession($)
+  await clock.settle()
+  expect(st.reads).toBe(0)
+})
+
+test('429 kèm Retry-After dài: lùi theo Retry-After (tối đa 60 phút)', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, RATE_LIMITED(T0 + 30 * 60_000))
+  stubSession(on)
+  await startSession($)
+  await clock.settle()
+  expect(st.reads).toBe(1)
+  await clock.advance(60_000 * 29)
+  expect(st.reads).toBe(1) // 5 phút đã qua, nhưng Retry-After bắt đợi 30 phút
+  await clock.advance(60_000 * 2)
+  expect(st.reads).toBe(2)
+})
+
+test('nút ↻: tối đa một lần mỗi 60 giây; đang lùi thì không đọc và toast giờ thử lại', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  const toasts = toastsOf(on)
+  await status($)
+  expect(st.reads).toBe(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'quota-refresh' })
+  await clock.settle()
+  expect(st.reads).toBe(1) // vừa đọc chưa tới 60 giây
+  expect(toasts.some(t => /chưa tới 60 giây/.test(t))).toBe(true)
+  await clock.advance(61_000)
+  await ui.press({ key: 'quota-refresh' })
+  await clock.settle()
+  expect(st.reads).toBe(2)
+  await ui.press({ key: 'quota-refresh' }) // bấm dồn: bỏ qua
+  await ui.press({ key: 'quota-refresh' })
+  await clock.settle()
+  expect(st.reads).toBe(2)
+  // Đang lùi vì 429: bấm ↻ không đọc, toast giờ thử lại.
+  st.list = RATE_LIMITED()
+  await clock.advance(61_000)
+  await ui.press({ key: 'quota-refresh' })
+  await clock.settle()
+  expect(st.reads).toBe(3)
+  await clock.advance(61_000)
+  await ui.press({ key: 'quota-refresh' })
+  await clock.settle()
+  expect(st.reads).toBe(3)
+  expect(toasts.some(t => /Quota đang bị giới hạn, thử lại sau 17:0\d/.test(t))).toBe(true)
+  await ui.unmount()
+})
+
+/** countingCswap + worker giả (spawn) để chạy giao_viec thật. */
+function countingWorker(on: On, list: string) {
+  const st = countingCswap(on, list)
+  const spawned: string[][] = []
+  on('process.spawn', async function* (_$, e) {
+    spawned.push([...e.argv])
+    yield { stream: 'stdout' as const, text: '{"type":"result","result":"OK","session_id":"s-q"}\n' }
+    return { value: { code: 0, signal: null } }
+  })
+  return { st, spawned }
+}
+
+test('giao_viec không ép đọc: bản chung còn mới thì không gọi cswap list, vẫn chọn tài khoản từ bản chung', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = sharedQuota()
+  const { st, spawned } = countingWorker(on, ACCOUNTS({ h5: 90, d7: 90 }))
+  const r = await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
+  expect(textOf(r)).toContain('OK')
+  expect(st.reads).toBe(0)
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3']) // TK3 ít dùng nhất theo bản chung
+})
+
+test('giao_viec: bản chung quá TTL thì đọc một lần; đang lùi vì 429 thì dùng số liệu cũ, không gọi cswap', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  presetStore = sharedQuota({ at: T0 - 30 * 60_000, tryAt: T0 - 30 * 60_000 })
+  const { st, spawned } = countingWorker(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
+  expect(st.reads).toBe(1)
+  st.list = RATE_LIMITED()
+  await clock.advance(60_000 * 20)
+  await $.tool.run({ tool: TOOL, viec: 'y', muc: 'nhe', cho_sua: false } as never) // quá TTL: đọc, gặp 429
+  expect(st.reads).toBe(2)
+  await $.tool.run({ tool: TOOL, viec: 'z', muc: 'nhe', cho_sua: false } as never) // đang lùi: không đọc, vẫn giao được
+  await $.tool.run({ tool: TOOL, viec: 'w', muc: 'nhe', cho_sua: false } as never)
+  expect(st.reads).toBe(2)
+  expect(spawned.length).toBe(4)
 })
 
 // ---- Mở lại / reload: nhật ký việc đã giao ($.store 'jobs') ----

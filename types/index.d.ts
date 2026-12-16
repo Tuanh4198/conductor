@@ -68,6 +68,16 @@ export type QuotaAccount = {
   /** Thời điểm đặt lại (ISO). */
   h5Reset?: string
   d7Reset?: string
+  /** cswap không làm mới được usage của tài khoản này: lỗi ('http-429', 'timeout'…) hoặc 'stale' (số liệu quá cũ). */
+  err?: string
+  /** Tài khoản đặt `cswap disable`. */
+  disabled?: boolean
+  /** Mốc (ms) lúc số liệu h5 / d7 được cswap đo; số cũ giữ lại khi cswap không đọc được chỉ dùng tới 2 giờ. */
+  usageAt?: number
+  /** Tuổi (giây) số liệu lúc đọc (chỉ dùng nội bộ khi đọc, không lưu). */
+  ageS?: number
+  /** Thời điểm (ms) cswap cho thử lại (Retry-After), nếu có. */
+  retryAt?: number
 }
 
 /**
@@ -165,6 +175,8 @@ declare module 'claude-code' {
       quotaErr: string
       /** Đang chạy `cswap list`. */
       quotaBusy: boolean
+      /** Quota đang lùi vì cswap lỗi / 429: mốc (ms) được thử lại; 0 = không lùi. */
+      quotaRetryAt: number
       /** Nhịp vẽ lại để thời gian chạy tăng dần. */
       tick: number
     }

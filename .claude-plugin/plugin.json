@@ -1,6 +1,6 @@
 {
   "name": "conductor",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap; pane cây điều phối.",
   "types": "./types/index.d.ts",
   "network": {
@@ -64,8 +64,8 @@
     "quotaRefreshMinutes": {
       "type": "number",
       "title": "Phút giữa hai lần đọc quota",
-      "description": "Pane đọc quota cswap tối đa một lần mỗi chừng này phút (bấm ↻ hoặc giao việc thì đọc ngay).",
-      "default": 5
+      "description": "Quota cswap được đọc tối đa một lần mỗi chừng này phút, dùng chung giữa các cửa sổ (cộng lệch ngẫu nhiên tới 20%). Giao việc dùng bản đã đọc; nút ↻ ép đọc tối đa một lần mỗi 60 giây. Lỗi / 429 thì tự lùi 5 → 60 phút.",
+      "default": 15
     }
   }
 }
