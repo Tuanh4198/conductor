@@ -14,6 +14,7 @@ Việc có thể giao cho các tài khoản Claude khác (quản lý bằng `csw
 | Theo dõi worker | Chỉ ngắt khi im lặng quá lâu (treo) hoặc vượt trần; bị ngắt thì trả `session_id` + file đã đổi để làm tiếp (`tiep_phien`) |
 | Nhắc review | Hết lượt mà còn code chưa qua `conductor:reviewer` thì tự gửi lượt nhắc (tối đa 2 lần) |
 | Pane cây điều phối | Cây ngang trái → phải: phiên điều phối → worker CLI / subagent → subagent con; mỗi thẻ có model, tài khoản, trạng thái, thời gian, chi phí ước tính và các bước (thu gọn / mở được) |
+| Mở lại / reload | Cây giữ theo hội thoại, nhật ký việc đã giao trong `$.store`, nút ▶ làm tiếp, tool `viec_da_giao` (xem mục "Mở lại / reload") |
 | Lệnh `/conductor panel \| status \| on \| off \| clear` | Mở pane, xem quota, bật/tắt, xoá cây |
 
 Pane:
@@ -41,6 +42,34 @@ TK4  ⊘ không dùng                           (không có email thì hiện TK
 ```
 
 Thẻ CLI hiện email tài khoản ở dòng mờ; tiêu đề chỉ có `@TK{số}` khi tài khoản không có email.
+
+## Mở lại / reload
+
+Đóng cửa sổ, reload hay mở lại hội thoại cũ thì tiến trình worker (`cswap run …`) chết theo plugin. Từ 0.5.0 plugin giữ đủ dấu vết để làm tiếp:
+
+| Việc | Cách giữ |
+|---|---|
+| Cây trong pane | Atom `tree` / `collapsed` ghi với `lasts: "transcript"`: mở lại hội thoại (resume / fork) thì cây trở lại trước `session.start`; `/clear` thì bắt đầu trống. Nút còn "đang chạy" mà không có tiến trình nào thì đổi thành ⚠ (bị ngắt). Mỗi giá trị tối đa 100.000 ký tự nên cây giữ 30 nút × 12 bước gần nhất |
+| Nhật ký việc đã giao | `$.store` khoá `jobs`, dùng chung giữa các phiên: ≤ 60 việc mới nhất, bỏ việc quá 30 ngày. Mỗi việc có brief (600 ký tự đầu), model, tài khoản, `session_id` của worker, số bước, vài bước cuối, kết quả, file đã đổi |
+| Khi ghi | Lúc bắt đầu; **ngay khi worker báo `session_id`** (dòng `system/init`, trước khi xong, để còn `tiep_phien`); tiến độ cách nhau ≥ 15 giây; lần cuối khi xong. Nhịp 30 giây làm mới `beatAt` của việc đang chạy |
+| Phát hiện gián đoạn | `session.start`: việc `run` có `beatAt` cũ hơn 90 giây → `gian-doan` (việc phiên khác còn nhịp thì không đụng). `session.end` (đóng, reload, `/clear`): đánh dấu ngay các việc đang chạy ở đây |
+
+Có việc gián đoạn của thư mục hiện tại thì hiện toast "n việc giao trước đó bị gián đoạn — xem pane Conductor" và thêm "· n việc gián đoạn" vào dòng trạng thái.
+
+Pane có khối **VIỆC TRƯỚC ĐÓ** (chỉ hiện khi có dữ liệu của thư mục hiện tại), dưới khối tài khoản:
+
+```
+VIỆC TRƯỚC ĐÓ
+⚠ Sửa API om-order
+  sonnet · a@example.com · 7 bước · 12 phút trước
+  ▶ làm tiếp  ✕ bỏ qua
+▸ 3 việc gần đây                  (bấm để mở: ✓/✗ tên việc · model · thời gian, tối đa 5, mặc định thu gọn)
+```
+
+- **▶ làm tiếp**: gửi vào phiên một lời nhắc để điều phối gọi `giao_viec` với `tiep_phien=<session_id>` và đúng tài khoản / mức / `cho_sua` cũ. Việc chưa có `session_id` thì lời nhắc yêu cầu giao lại từ đầu kèm brief gốc (và việc cũ được đánh dấu bỏ qua). Việc làm tiếp cập nhật lại chính dòng nhật ký cũ (tìm theo `session_id`), không tạo dòng mới.
+- **✕ bỏ qua**: đánh dấu `bo-qua`, việc biến khỏi khối và khỏi `viec_da_giao`.
+
+Tool `viec_da_giao` (`chi_gian_doan?`, `tat_ca_thu_muc?`) cho điều phối đọc lại nhật ký: mặc định thư mục hiện tại, mới nhất trước, tối đa 20 việc, kèm trạng thái, model, tài khoản, `session_id`, file đã đổi, kết quả ngắn. Mô tả của `giao_viec` dặn gọi nó sau khi mở lại / reload hoặc khi người dùng hỏi đã làm gì.
 
 ## Chọn tài khoản khi giao việc
 

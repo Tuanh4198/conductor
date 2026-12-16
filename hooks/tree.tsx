@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Hook } from 'claude-code'
 
-import type { ConductorNode, ConductorStep, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import type { ConductorJob, ConductorNode, ConductorStep, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import { fmtAgo, jobEnd, readJobs, sameDir } from './journal.tsx'
 
 type RenderEvent = Parameters<Hook<'ui.render'>>[1]
 
@@ -62,26 +63,46 @@ export async function cyclePrio($: EngineInterface, n: number): Promise<void> {
   await update($, tick, c => c + 1)
 }
 
-/** Giới hạn để cây không phình mãi trong phiên dài. */
-const MAX_NODES = 80
-const MAX_STEPS = 40
+/**
+ * Giới hạn để cây không phình mãi trong phiên dài. Cây ghi với `lasts: "transcript"`: một giá trị tối đa 100.000 ký tự,
+ * nên số nút / bước giữ ít và `prune` còn kiểm theo kích thước thật (MAX_CHARS).
+ */
+const MAX_NODES = 30
+const MAX_STEPS = 12
+const MAX_CHARS = 90_000
 /** Số bước hiện trong một thẻ đang mở. */
 const SHOWN_STEPS = 6
 /** Độ sâu tối đa vẽ ra (phòng vòng lặp cha – con). */
 const MAX_DEPTH = 8
 
-/** Bỏ các nút đã xong cũ nhất khi vượt MAX_NODES (giữ nút gốc và nút đang chạy). */
+/** Bỏ các nút đã xong cũ nhất khi vượt MAX_NODES hoặc MAX_CHARS (giữ nút gốc và nút đang chạy). */
 function prune(t: Record<string, ConductorNode>): Record<string, ConductorNode> {
-  const ids = Object.keys(t)
-  if (ids.length <= MAX_NODES) return t
-  const drop = Object.values(t)
+  const out = { ...t }
+  const old = Object.values(t)
     .filter(n => n.id !== 'main' && n.state !== 'run')
     .sort((a, b) => a.startedAt - b.startedAt)
-    .slice(0, ids.length - MAX_NODES)
-    .map(n => n.id)
-  const out = { ...t }
-  for (const id of drop) delete out[id]
+  let size = JSON.stringify(out).length
+  for (const n of old) {
+    if (Object.keys(out).length <= MAX_NODES && size <= MAX_CHARS) break
+    size -= JSON.stringify(n).length + n.id.length + 4
+    delete out[n.id]
+  }
   return out
+}
+
+/**
+ * Đánh dấu 'hang' các nút worker CLI còn 'run' mà không có tiến trình nào của phiên này chạy (cây khôi phục từ hội thoại cũ).
+ * Nút subagent giữ nguyên: nó có thể vẫn chạy trong tiến trình này và tự kết thúc qua agent.report.
+ */
+export async function markStaleNodes($: EngineInterface, alive: ReadonlySet<string>): Promise<void> {
+  const now = await $.clock.now()
+  await update($, tree, t => {
+    const stale = Object.values(t).filter(n => n.kind === 'cli' && n.state === 'run' && !alive.has(n.id))
+    if (!stale.length) return t
+    const out = { ...t }
+    for (const n of stale) out[n.id] = { ...n, state: 'hang', endedAt: now, steps: n.steps.map(s => (s.state === 'run' ? { ...s, state: 'err' as const } : s)) }
+    return out
+  }, { lasts: 'transcript' })
 }
 
 /** Bảo đảm có nút gốc (phiên điều phối). */
@@ -92,7 +113,7 @@ export async function ensureMain($: EngineInterface, model?: string): Promise<vo
     if (m) return model && !m.model ? { ...t, main: { ...m, model } } : t
     const main: ConductorNode = { id: 'main', parent: 'main', kind: 'main', title: 'Điều phối', model: model ?? '', state: 'run', startedAt: now, steps: [], stepCount: 0 }
     return { ...t, main }
-  })
+  }, { lasts: 'transcript' })
 }
 
 export async function addNode(
@@ -105,14 +126,14 @@ export async function addNode(
     const parent = t[n.parent] ? n.parent : 'main'
     const node: ConductorNode = { ...n, parent, state: 'run', startedAt: now, steps: [], stepCount: 0 }
     return prune({ ...t, [n.id]: node })
-  })
+  }, { lasts: 'transcript' })
 }
 
 export async function patchNode($: EngineInterface, id: string, p: Partial<ConductorNode>): Promise<void> {
   await update($, tree, t => {
     const n = t[id]
     return n ? { ...t, [id]: { ...n, ...p } } : t
-  })
+  }, { lasts: 'transcript' })
 }
 
 export async function endNode($: EngineInterface, id: string, state: ConductorNode['state'], cost?: number): Promise<void> {
@@ -131,16 +152,16 @@ export async function addStep($: EngineInterface, nodeId: string, step: Conducto
   await update($, tree, t => {
     const n = t[nodeId]
     if (!n) return t
-    return { ...t, [nodeId]: { ...n, steps: [...n.steps, step].slice(-MAX_STEPS), stepCount: n.stepCount + 1 } }
-  })
+    return prune({ ...t, [nodeId]: { ...n, steps: [...n.steps, step].slice(-MAX_STEPS), stepCount: n.stepCount + 1 } })
+  }, { lasts: 'transcript' })
 }
 
 export async function endStep($: EngineInterface, nodeId: string, stepId: string, state: ConductorStep['state']): Promise<void> {
   await update($, tree, t => {
     const n = t[nodeId]
     if (!n) return t
-    return { ...t, [nodeId]: { ...n, steps: n.steps.map(s => (s.id === stepId ? { ...s, state } : s)) } }
-  })
+    return prune({ ...t, [nodeId]: { ...n, steps: n.steps.map(s => (s.id === stepId ? { ...s, state } : s)) } })
+  }, { lasts: 'transcript' })
 }
 
 /** Nhãn ngắn của một bước: file, lệnh, mẫu tìm, mô tả. */
@@ -175,7 +196,15 @@ const ICON: Record<string, string> = { run: '●', ok: '✓', err: '✗', hang: 
 const COLOR: Record<string, string> = { run: 'claude', ok: 'success', err: 'error', hang: 'warning' }
 
 /** Vẽ pane: cây ngang trái → phải, mỗi nút là một thẻ có các bước bên trong. */
-export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: { onRefresh: () => void; max5h: number; max7d: number }) {
+/** Mã trong atom `collapsed` cho biết danh sách việc đã xong ở khối VIỆC TRƯỚC ĐÓ đang mở (mặc định thu gọn). */
+const HISTORY_OPEN = '~history'
+const MAX_HISTORY = 5
+
+export async function renderPane(
+  $: EngineInterface,
+  e: RenderEvent,
+  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void },
+) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const t = await read($, tree)
   const closed = new Set(await read($, collapsed))
@@ -186,13 +215,22 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
   const prio = await readPrio($)
   await read($, tick) // đăng ký vẽ lại theo nhịp (việc đang chạy, mỗi phút để "X' trước" tăng)
   const now = await $.clock.now()
+  // Việc trước đó của thư mục hiện tại (nhật ký ở $.store, không tự báo vẽ lại: ghi xong thì tăng `tick`).
+  const cwd = await $.session.cwd().catch(() => '')
+  const mine = (await readJobs($)).filter(j => sameDir(j.cwd, cwd))
+  const broken = mine.filter(j => j.state === 'gian-doan').sort((a, b) => b.startedAt - a.startedAt)
+  const history = mine
+    .filter(j => j.state === 'ok' || j.state === 'err' || j.state === 'hang')
+    .sort((a, b) => jobEnd(b) - jobEnd(a))
+    .slice(0, MAX_HISTORY)
+  const historyOpen = closed.has(HISTORY_OPEN)
 
   const children = (id: string) =>
     Object.values(t)
       .filter(n => n.parent === id && n.id !== id)
       .sort((a, b) => a.startedAt - b.startedAt)
 
-  const toggle = (id: string) => update($, collapsed, c => (c.includes(id) ? c.filter(x => x !== id) : [...c, id]))
+  const toggle = (id: string) => update($, collapsed, c => (c.includes(id) ? c.filter(x => x !== id) : [...c, id]), { lasts: 'transcript' })
 
   /** Email của tài khoản worker CLI, nếu có trong dữ liệu quota. */
   const cliEmail = (n: ConductorNode) => (n.kind === 'cli' && n.account !== undefined ? accs.find(a => a.number === n.account)?.email : undefined)
@@ -312,6 +350,44 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
         )
       })}
       {qErr && <Text dimColor wrap="truncate-end">{`Lỗi đọc quota: ${qErr}`}</Text>}
+      {(broken.length > 0 || history.length > 0) && (
+        <Box flexDirection="column" flexShrink={0} marginTop={1}>
+          <Text bold>VIỆC TRƯỚC ĐÓ</Text>
+          {broken.map(j => (
+            <Box key={`broken-${j.id}`} flexDirection="column" flexShrink={0}>
+              <Text color="warning" wrap="truncate-end">{`⚠ ${j.title}`}</Text>
+              <Text dimColor wrap="truncate-end">
+                {`  ${j.model} · ${j.email ?? accs.find(a => a.number === j.account)?.email ?? `TK${j.account}`} · ${j.stepCount} bước · ${fmtAgo(now - jobEnd(j))}`}
+              </Text>
+              <Box flexDirection="row" flexShrink={0}>
+                <Box flexShrink={0}>
+                  <Text>{'  '}</Text>
+                </Box>
+                <Button key={`resume-${j.id}`} plain onPress={() => quotaOpts.onResume(j)}>
+                  <Text color="suggestion">▶ làm tiếp</Text>
+                </Button>
+                <Box flexShrink={0}>
+                  <Text>{'  '}</Text>
+                </Box>
+                <Button key={`dismiss-${j.id}`} plain onPress={() => quotaOpts.onDismiss(j.id)}>
+                  <Text dimColor>✕ bỏ qua</Text>
+                </Button>
+              </Box>
+            </Box>
+          ))}
+          {history.length > 0 && (
+            <Button key="history-toggle" plain onPress={() => toggle(HISTORY_OPEN)}>
+              <Text dimColor>{`${historyOpen ? '▾' : '▸'} ${history.length} việc gần đây`}</Text>
+            </Button>
+          )}
+          {historyOpen &&
+            history.map(j => (
+              <Text key={`history-${j.id}`} dimColor wrap="truncate-end">
+                {`${j.state === 'ok' ? '✓' : '✗'} ${j.title} · ${j.model} · ${fmtAgo(now - jobEnd(j))}`}
+              </Text>
+            ))}
+        </Box>
+      )}
       {main ? (
         <Box overflowX="scroll" flexDirection="column">
           {branch(main, 0)}

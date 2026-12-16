@@ -1,14 +1,17 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { ConductorNode, PrioLevel, PrioMap, QuotaAccount } from '../types'
-import { PANE, addNode, addStep, endNode, endStep, ensureMain, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
+import type { ConductorJob, ConductorNode, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import { BEAT_MS, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob } from './journal.tsx'
+import { PANE, addNode, addStep, endNode, endStep, ensureMain, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
 
 type Api = EngineInterface
 
 const P = 'conductor'
 const TOOL = 'giao_viec'
 const TOOL_FULL = `mcp__${P}__${TOOL}`
+const TOOL_LIST = 'viec_da_giao'
+const TOOL_LIST_FULL = `mcp__${P}__${TOOL_LIST}`
 
 const enabled = atom({ plugin: 'conductor', key: 'enabled' } as const, true)
 const dirty = atom({ plugin: 'conductor', key: 'dirty' } as const, false)
@@ -76,6 +79,7 @@ QUY TẮC (không cần người dùng nhắc):
 - Không tự gõ lệnh cswap / claude -p bằng Bash; luôn qua tool này.
 - Brief đầy đủ (mục tiêu, file, ràng buộc, cách kiểm tra): worker không thấy hội thoại.
 - Worker bị ngắt vì treo: gọi lại với tiep_phien = session_id và cùng tai_khoan.
+- Sau khi mở lại / reload, hoặc khi người dùng hỏi đã làm gì: gọi viec_da_giao; việc gián đoạn có session_id thì làm tiếp bằng tiep_phien.
 - Tool báo không giao được mới dùng subagent conductor:coder / conductor:batch.
 - Có code bị sửa thì phải giao subagent conductor:reviewer kiểm trước khi kết thúc.`
 
@@ -239,7 +243,157 @@ async function refreshStatus($: Api, extra = '') {
   if (!(await read($, enabled))) return $.ui.status('Điều phối: tắt')
   const n = await read($, running)
   const d = await read($, dirty)
-  $.ui.status(`Điều phối${n ? ` · ${n} việc cswap` : ''}${d ? ' · chưa review' : ''}${extra}`)
+  $.ui.status(`Điều phối${n ? ` · ${n} việc cswap` : ''}${d ? ' · chưa review' : ''}${interruptedHere ? ` · ${interruptedHere} việc gián đoạn` : ''}${extra}`)
+}
+
+// ---- Nhật ký việc đã giao ($.store 'jobs'): xem journal.tsx ----
+
+/** Việc (id nhật ký) và nút cây do module này đang chạy: không đánh dấu gián đoạn, nhịp 30 giây làm mới beatAt. */
+const liveJobs = new Set<string>()
+const liveNodes = new Set<string>()
+/** Số việc gián đoạn của thư mục hiện tại (hiện trên dòng trạng thái). */
+let interruptedHere = 0
+
+/**
+ * Đồng bộ nhật ký: làm mới nhịp các việc đang chạy ở đây; việc 'run' mất chủ (beatAt cũ hơn STALE_MS, không phải của module này) → 'gian-doan'.
+ * Rồi đếm việc gián đoạn của thư mục `cwd`, cập nhật dòng trạng thái; `notify` thì báo toast. Không bao giờ throw.
+ */
+async function syncJobs($: Api, opts: { cwd?: string; notify?: boolean } = {}): Promise<void> {
+  try {
+    const wrote = await mutateJobs($, (jobs, now) => {
+      let changed = false
+      const out = jobs.map((j): ConductorJob => {
+        // Việc module này còn chạy thì luôn là 'run' (kể cả khi phiên khác hay session.end đã đánh dấu 'gian-doan' nhầm): không để mở trùng worker.
+        if (liveJobs.has(j.id) && (j.state === 'run' || j.state === 'gian-doan')) {
+          changed = true
+          return reviveJob(j, now)
+        }
+        if (j.state !== 'run') return j
+        if (now - j.beatAt > STALE_MS) {
+          changed = true
+          return { ...j, state: 'gian-doan', endedAt: j.beatAt }
+        }
+        return j
+      })
+      return changed ? out : undefined
+    })
+    const cwd = opts.cwd ?? (await $.session.cwd().catch(() => ''))
+    const n = (await readJobs($)).filter(j => j.state === 'gian-doan' && sameDir(j.cwd, cwd)).length
+    const moved = n !== interruptedHere
+    interruptedHere = n
+    if (moved) await refreshStatus($)
+    if (opts.notify && n) $.ui.toast(`${n} việc giao trước đó bị gián đoạn — xem pane Conductor`)
+    if (wrote || moved) await update($, tick, c => c + 1)
+  } catch {
+    /* nhật ký chỉ để hiển thị / làm tiếp: lỗi ở đây không được làm hỏng việc đang chạy */
+  }
+}
+
+/** Ghi nhật ký có bắt lỗi (store hỏng không được chặn việc giao). */
+function journal($: Api, change: (jobs: ConductorJob[], now: number) => ConductorJob[] | undefined): Promise<boolean> {
+  return mutateJobs($, change).then(
+    wrote => wrote,
+    () => false,
+  )
+}
+
+/**
+ * Giữ chỗ việc cũ khi làm tiếp (tiep_phien), nguyên tử theo version: đọc lại bản ghi HIỆN TẠI trong chính lần ghi rồi mới quyết định.
+ * Từ chối khi module này đang chạy việc đó (bất kể trạng thái), hoặc việc đang 'run' với nhịp còn mới mà không phải do cú bấm "▶ làm tiếp" giữ chỗ
+ * (beatAt <= resumeSentAt). Cho phép thì ghi luôn 'run' + beatAt mới, xoá resumeSentAt / endedAt: lần gọi song song kế tiếp sẽ thấy việc đang chạy.
+ * `prior` là bản ghi TRƯỚC khi giữ chỗ; `at` là mốc giữ chỗ (để nhả đúng lần giữ của mình).
+ */
+async function claimPrior($: Api, session: string): Promise<{ prior?: ConductorJob; at?: number; refusal?: string }> {
+  const out: { prior?: ConductorJob; at?: number; refusal?: string } = {}
+  try {
+    const wrote = await mutateJobs($, (jobs, now) => {
+      delete out.prior // mỗi lần thử lại (ghi trượt version) quyết định lại từ đầu
+      delete out.at
+      delete out.refusal
+      const cur = jobs.find(j => j.workerSession === session)
+      if (!cur) return undefined
+      const isHeld = cur.resumeSentAt !== undefined && cur.beatAt <= cur.resumeSentAt
+      if (liveJobs.has(cur.id) || (cur.state === 'run' && now - cur.beatAt < STALE_MS && !isHeld)) {
+        out.refusal = `Việc này đang có worker khác chạy (session ${session}), không mở trùng.`
+        return undefined
+      }
+      out.prior = cur
+      out.at = now
+      const { resumeSentAt, ...rest } = cur
+      void resumeSentAt
+      return jobs.map(j => (j.id === cur.id ? reviveJob(rest, now) : j))
+    })
+    if (out.prior && !wrote) return { refusal: `Không giữ chỗ được việc này (nhật ký đang bận), thử lại sau (session ${session}).` }
+  } catch {
+    return {} // store hỏng: không có gì để bảo vệ, giao như việc không có nhật ký cũ
+  }
+  return out
+}
+
+/** Nhả chỗ đã giữ khi giao_viec thoát sớm (không có tài khoản, lỗi quota): việc về lại trạng thái cũ ('run' cũ → 'gian-doan'), không phải đợi 90 giây. */
+function releasePrior($: Api, prior: ConductorJob, at: number): Promise<boolean> {
+  return journal($, jobs =>
+    jobs.map((x): ConductorJob => {
+      if (x.id !== prior.id || x.state !== 'run' || x.beatAt !== at) return x
+      return { ...x, state: prior.state === 'run' ? 'gian-doan' : prior.state, beatAt: prior.beatAt, endedAt: prior.endedAt ?? prior.beatAt }
+    }),
+  )
+}
+
+/** Lý do `session.end` có nghĩa tiến trình thoát (hoặc plugin bị gỡ) nên worker chết theo; 'clear' / 'resume' thì tiến trình sống tiếp. */
+const EXIT_REASONS: ReadonlySet<string> = new Set(['prompt_input_exit', 'logout', 'other', 'unload'])
+
+/** Việc đang trong lúc xử lý cú bấm "▶ làm tiếp" ở cửa sổ này (chặn bấm đúp trước khi store kịp ghi). */
+const resuming = new Set<string>()
+
+/**
+ * Bấm "▶ làm tiếp": giữ chỗ trong nhật ký trước (state 'run' + beatAt mới + resumeSentAt, ghi có version) rồi mới gửi lời nhắc vào phiên.
+ * Việc đã 'run' với nhịp còn mới (đang có worker, hoặc cửa sổ khác vừa bấm) thì chỉ báo toast, không gửi lần hai.
+ * Giữ chỗ mà quá 90 giây không ai gọi giao_viec thì nhịp cũ đi và việc tự trở lại 'gian-doan'.
+ */
+async function resumeJob($: Api, j: ConductorJob): Promise<void> {
+  if (resuming.has(j.id)) return
+  resuming.add(j.id)
+  try {
+    // `cur` là bản ghi HIỆN TẠI đọc trong chính lần ghi (không dùng ảnh chụp lúc vẽ pane `j`, có thể đã cũ): lời nhắc và quyết định bỏ qua dựa vào nó.
+    const claim: { at?: number; cur?: ConductorJob } = {}
+    const wrote = await mutateJobs($, (jobs, now) => {
+      delete claim.at // mỗi lần thử lại (ghi trượt version) quyết định lại từ đầu
+      delete claim.cur
+      const cur = jobs.find(x => x.id === j.id)
+      if (!cur || (cur.state !== 'gian-doan' && cur.state !== 'run') || (cur.state === 'run' && now - cur.beatAt < STALE_MS) || liveJobs.has(cur.id)) return undefined
+      claim.at = now
+      claim.cur = cur
+      return jobs.map(x => (x.id === j.id ? reviveJob(x, now, { resumeSentAt: now }) : x))
+    })
+    const mark = wrote ? claim.at : undefined
+    const cur = claim.cur
+    if (mark === undefined || !cur) {
+      $.ui.toast('Việc đang được làm tiếp')
+      return
+    }
+    let isSent = true
+    try {
+      await $.prompt.submit({ text: resumeText(cur), consent: 'Bấm "▶ làm tiếp" trong pane Conductor' })
+    } catch {
+      isSent = false
+      // Không gửi được: trả việc về 'gian-doan' (chỉ khi chưa ai làm tiếp, tức nhịp vẫn là của lần giữ chỗ này).
+      await journal($, jobs => jobs.map((x): ConductorJob => (x.id === j.id && x.resumeSentAt === mark && x.beatAt === mark ? { ...x, state: 'gian-doan', endedAt: mark } : x)))
+    }
+    // Chưa có session_id thì điều phối giao lại từ đầu bằng một việc mới: việc cũ coi như đã xử lý.
+    if (isSent && !cur.workerSession) await dismissJob($, j.id)
+    else await update($, tick, c => c + 1)
+  } catch {
+    /* nhật ký lỗi: không làm hỏng cú bấm */
+  } finally {
+    resuming.delete(j.id)
+  }
+}
+
+async function dismissJob($: Api, id: string): Promise<void> {
+  await journal($, jobs => patchJobs(jobs, id, { state: 'bo-qua' }))
+  await syncJobs($)
+  await update($, tick, c => c + 1) // pane đọc nhật ký từ store (không tự báo vẽ lại)
 }
 
 type WorkerOutcome = {
@@ -256,7 +410,12 @@ type WorkerOutcome = {
  * Chạy worker qua cswap, đọc stream-json. Chỉ ngắt khi im lặng quá IDLE_MS (treo)
  * hoặc vượt trần HARD_MS; dùng hẹn giờ (không tính vào ngân sách thời gian của hook).
  */
-type StepHooks = { start: (id: string, tool: string, label: string) => Promise<void>; end: (id: string, isError: boolean) => Promise<void> }
+type StepHooks = {
+  start: (id: string, tool: string, label: string) => Promise<void>
+  end: (id: string, isError: boolean) => Promise<void>
+  /** Gọi ngay khi biết (hoặc đổi) session_id của worker: để ghi nhật ký trước khi worker xong. */
+  session: (id: string) => Promise<void>
+}
 
 async function runWorker($: Api, argv: string[], input: string, label: string, steps: StepHooks): Promise<WorkerOutcome> {
   const out: WorkerOutcome = { how: 'xong', code: null, steps: 0, stderr: '' }
@@ -303,7 +462,10 @@ async function runWorker($: Api, argv: string[], input: string, label: string, s
         } catch {
           continue
         }
-        if (j.session_id) out.sessionId = j.session_id
+        if (j.session_id && j.session_id !== out.sessionId) {
+          out.sessionId = j.session_id
+          await steps.session(j.session_id) // dòng system/init: quan trọng nhất để còn làm tiếp được
+        }
         if (j.type === 'user') {
           for (const c of j.message?.content ?? []) if (c.type === 'tool_result' && c.tool_use_id) await steps.end(c.tool_use_id, !!c.is_error)
         }
@@ -333,17 +495,25 @@ async function runWorker($: Api, argv: string[], input: string, label: string, s
   return out
 }
 
-/** File đã đổi trong thư mục làm việc: để điều phối biết việc dở tới đâu. */
-async function changedFiles($: Api): Promise<string> {
+/** Các dòng `git status --porcelain` của thư mục làm việc; undefined khi không đọc được. */
+async function gitLines($: Api): Promise<string[] | undefined> {
   try {
-    const r = await $.process.run(['git', 'status', '--porcelain'], { timeoutMs: 30_000 })
-    const lines = r.stdout.split(/\r?\n/).filter(Boolean)
-    if (!lines.length) return '(không có file nào đổi)'
-    return lines.slice(0, 40).join('\n') + (lines.length > 40 ? `\n… và ${lines.length - 40} file khác` : '')
+    const r = await $.process.run(['git', 'status', '--porcelain'], { timeoutMs: 10_000 })
+    return r.stdout.split(/\r?\n/).filter(Boolean)
   } catch {
-    return '(không đọc được git status)'
+    return undefined
   }
 }
+
+/** File đã đổi trong thư mục làm việc: để điều phối biết việc dở tới đâu. */
+function changedFiles(lines: string[] | undefined): string {
+  if (!lines) return '(không đọc được git status)'
+  if (!lines.length) return '(không có file nào đổi)'
+  return lines.slice(0, 40).join('\n') + (lines.length > 40 ? `\n… và ${lines.length - 40} file khác` : '')
+}
+
+/** Đường dẫn file đã đổi cho nhật ký (≤ 20): bỏ hai ký tự trạng thái đầu dòng porcelain. */
+const changedPaths = (lines: string[] | undefined): string[] => (lines ?? []).slice(0, 20).map(l => l.slice(3).trim())
 
 /**
  * Phiên worker do giao_viec mở (cswap run … claude -p) cũng nạp plugin này:
@@ -387,7 +557,23 @@ export const register: Register = (on, options) => {
       },
       isDeferred: false,
     })
+    await $.tool.register({
+      name: TOOL_LIST,
+      description:
+        'Liệt kê việc đã giao bằng giao_viec (kể cả của các phiên trước, đã đóng / reload): trạng thái, model, tài khoản, session_id, file đã đổi, kết quả ngắn. Mặc định chỉ thư mục hiện tại, mới nhất trước, tối đa 20 việc. Việc gián đoạn có session_id thì làm tiếp bằng giao_viec với tiep_phien.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          chi_gian_doan: { type: 'boolean', description: 'true: chỉ liệt kê việc bị gián đoạn.' },
+          tat_ca_thu_muc: { type: 'boolean', description: 'true: gồm cả việc giao từ thư mục khác.' },
+        },
+        required: [],
+      },
+      isDeferred: false,
+    })
     await quiet(ensureMain($))
+    await quiet(markStaleNodes($, liveNodes)) // cây khôi phục từ hội thoại cũ: nút còn 'run' mà không có tiến trình thì đã chết
+    await syncJobs($, { cwd: e.cwd, notify: true })
     await refreshStatus($)
     void refreshAccounts($, true)
     if (CFG.openPanel) void $.ui.open({ id: PANE, title: 'Conductor' }).catch(() => undefined)
@@ -408,6 +594,8 @@ export const register: Register = (on, options) => {
         })().catch(() => undefined)
       }),
     )
+    // Nhịp 30 giây: làm mới beatAt của việc đang chạy ở đây, đánh dấu việc mất chủ là gián đoạn.
+    timers.push($.clock.every(BEAT_MS, () => void syncJobs($)))
     // Vẽ lại mỗi 5 giây khi có việc đang chạy (thời gian chạy tăng dần).
     timers.push(
       $.clock.every(5_000, () => {
@@ -484,7 +672,34 @@ export const register: Register = (on, options) => {
     }
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => renderPane($, e, { onRefresh: () => void refreshAccounts($, true), max5h: CFG.max5h, max7d: CFG.max7d }))
+  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) =>
+    renderPane($, e, {
+      onRefresh: () => void refreshAccounts($, true),
+      max5h: CFG.max5h,
+      max7d: CFG.max7d,
+      onResume: j => void resumeJob($, j),
+      onDismiss: id => void dismissJob($, id),
+    }),
+  )
+
+  // Đóng / reload cửa sổ: các việc đang chạy ở đây sắp bị cắt (tiến trình con chết theo module): ghi 'gian-doan' để lần mở lại làm tiếp được.
+  // Ngân sách chỉ 1,5 giây: một lần đọc + một lần ghi, không chờ gì thêm.
+  on('session.end', async ($, e, next) => {
+    // Chỉ khi tiến trình thật sự thoát / plugin bị gỡ. 'clear' và 'resume' thì tiến trình sống tiếp (worker vẫn chạy), không đánh dấu.
+    // Nếu vẫn đánh dấu nhầm, nhịp 30 giây (syncJobs) đưa việc đang chạy ở đây về 'run'.
+    if (EXIT_REASONS.has(e.reason) && liveJobs.size && !(await isWorker($))) {
+      await journal($, (jobs, now) => {
+        let changed = false
+        const out = jobs.map((j): ConductorJob => {
+          if (j.state !== 'run' || !liveJobs.has(j.id)) return j
+          changed = true
+          return { ...j, state: 'gian-doan', beatAt: now, endedAt: now }
+        })
+        return changed ? out : undefined
+      })
+    }
+    return next(e)
+  })
 
   // Quy tắc luôn có trong system prompt. Phiên chính (đã bị ẩn Edit): điều phối.
   // Subagent có cả Agent lẫn Edit: tự đánh giá, việc còn lớn thì chia tiếp.
@@ -541,33 +756,117 @@ export const register: Register = (on, options) => {
     const model = CFG.model[input.muc] ?? 'sonnet'
     const text = (t: string) => ({ result: t })
 
+    // Làm tiếp (tiep_phien): giữ chỗ việc cũ NGAY (trước cả lúc đọc quota) bằng một lần ghi có version, để hai lời gọi song song không cùng mở worker.
+    const claimed: Awaited<ReturnType<typeof claimPrior>> = input.tiep_phien ? await claimPrior($, input.tiep_phien) : {}
+    if (claimed.refusal) return text(claimed.refusal)
+    const prior = claimed.prior
+    // Thoát sớm sau khi đã giữ chỗ (không có tài khoản, lỗi quota): nhả chỗ để việc về 'gian-doan' ngay, không phải chờ 90 giây.
+    const release = async () => {
+      if (prior && claimed.at !== undefined) await releasePrior($, prior, claimed.at)
+    }
+
     const err = await refreshAccounts($, true)
-    if (err) return text(`Không đọc được quota từ cswap: ${err}`)
+    if (err) {
+      await release()
+      return text(`Không đọc được quota từ cswap: ${err}`)
+    }
     const { account, why } = pickAccount(await read($, accounts), input.tai_khoan, await readPrio($))
-    if (!account) return text(`Không giao được: ${why}. Tự làm bằng subagent, hạ mức, hoặc chờ quota.`)
+    if (!account) {
+      await release()
+      return text(`Không giao được: ${why}. Tự làm bằng subagent, hạ mức, hoặc chờ quota.`)
+    }
 
     const argv = ['cswap', 'run', String(account.number), '--', '-p', '--model', model, '--output-format', 'stream-json', '--verbose']
     if (input.cho_sua) argv.push('--permission-mode', 'acceptEdits')
     if (input.tiep_phien) argv.push('--resume', input.tiep_phien)
 
     const nodeId = `cli-${e.tool_use_id || ++stepSeq}`
-    await quiet(addNode($, {
-      id: nodeId,
-      parent: e.agentId ?? 'main',
-      kind: 'cli',
-      title: input.viec.split(/\r?\n/)[0]?.slice(0, 80) ?? '',
-      model,
-      account: account.number,
-      toolUseId: e.tool_use_id,
-    }))
-    await update($, running, n => n + 1)
-    await refreshStatus($)
+    // Nhật ký: làm tiếp thì cập nhật việc cũ (`prior`), không thì tạo việc mới.
+    const startedAt = await $.clock.now()
+    const jobId = prior?.id ?? `j${startedAt.toString(36)}-${++stepSeq}`
+    let isCounted = false // đã tăng bộ đếm `running`
+    let isJobDone = false // đã ghi trạng thái cuối của việc
+    let failure = ''
+    let pendingFinal: Partial<ConductorJob> | undefined // trạng thái cuối đã tính xong, chờ ghi
     try {
+      // Mọi bước có thể throw (store, clock, spawn…) nằm trong try: `finally` luôn dọn và không để việc kẹt ở 'run'.
+      liveNodes.add(nodeId)
+      liveJobs.add(jobId)
+      await quiet(addNode($, {
+        id: nodeId,
+        parent: e.agentId ?? 'main',
+        kind: 'cli',
+        title: input.viec.split(/\r?\n/)[0]?.slice(0, 80) ?? '',
+        model,
+        account: account.number,
+        toolUseId: e.tool_use_id,
+      }))
+      const convId = String((await $.session.id().catch(() => '')) ?? '')
+      const cwd = String((await $.session.cwd().catch(() => '')) ?? '')
+      let jobSteps = prior?.stepCount ?? 0
+      let jobRecent = prior?.lastSteps ?? []
+      let lastBeat = startedAt
+      const base = (): ConductorJob => {
+        const j: ConductorJob = {
+          id: jobId,
+          convId,
+          cwd,
+          title: prior?.title ?? input.viec.split(/\r?\n/)[0]?.slice(0, 80) ?? '',
+          brief: prior?.brief ?? input.viec.slice(0, 600),
+          muc: input.muc,
+          model,
+          account: account.number,
+          choSua: !!input.cho_sua,
+          state: 'run',
+          startedAt: prior?.startedAt ?? startedAt,
+          beatAt: startedAt,
+          stepCount: jobSteps,
+          lastSteps: jobRecent,
+        }
+        if (account.email) j.email = account.email
+        if (input.tiep_phien) j.workerSession = input.tiep_phien
+        return j
+      }
+      await journal($, jobs => upsertJob(jobs, base()))
+
+      await update($, running, n => n + 1)
+      isCounted = true
+      await refreshStatus($)
       const w = await runWorker($, argv, input.viec, `${model}@${account.number}`, {
-        start: (id, tool, label) => quiet(addStep($, nodeId, { id, tool, label, state: 'run' })),
+        start: async (id, tool, label) => {
+          await quiet(addStep($, nodeId, { id, tool, label, state: 'run' }))
+          jobSteps++
+          jobRecent = [...jobRecent, `${tool} ${label}`.trim().slice(0, 80)].slice(-5)
+          const now = await $.clock.now()
+          if (now - lastBeat < THROTTLE_MS) return // ghi tiến độ cách nhau ≥ 15 giây
+          lastBeat = now
+          const patch = { beatAt: now, stepCount: jobSteps, lastSteps: jobRecent }
+          await journal($, jobs => patchLive(jobs, jobId, patch))
+        },
         end: (id, isError) => quiet(endStep($, nodeId, id, isError ? 'err' : 'ok')),
+        // Có session_id là ghi NGAY (không đợi worker xong, không theo nhịp 15 giây): mất cái này là không làm tiếp được.
+        session: async id => {
+          const now = await $.clock.now()
+          lastBeat = now
+          await journal($, jobs => patchLive(jobs, jobId, { workerSession: id, beatAt: now }))
+        },
       })
       await quiet(endNode($, nodeId, w.how === 'xong' ? 'ok' : w.how === 'loi' ? 'err' : 'hang', w.cost))
+      const gitStatus = await gitLines($)
+      const endedAt = await $.clock.now()
+      const fin: Partial<ConductorJob> = {
+        state: w.how === 'xong' ? 'ok' : w.how === 'loi' ? 'err' : 'hang',
+        beatAt: endedAt,
+        endedAt,
+        stepCount: (prior?.stepCount ?? 0) + w.steps,
+        lastSteps: jobRecent,
+        changed: changedPaths(gitStatus),
+      }
+      if (w.sessionId) fin.workerSession = w.sessionId
+      if (w.result) fin.result = w.result.slice(0, 600)
+      if (w.cost !== undefined) fin.cost = w.cost
+      pendingFinal = fin
+      isJobDone = await journal($, jobs => patchJobs(jobs, jobId, fin)) // chỉ true khi thật sự đã ghi; false thì `finally` ghi lại một lần
       if (input.cho_sua) await update($, dirty, () => true)
       const state = {
         xong: 'xong',
@@ -583,7 +882,7 @@ export const register: Register = (on, options) => {
         lines.push(
           '',
           'VIỆC CÓ THỂ ĐANG DỞ. File đã đổi trong thư mục làm việc (có thể gồm thay đổi trước đó):',
-          await changedFiles($),
+          changedFiles(gitStatus),
           '',
           w.sessionId
             ? `Làm tiếp: gọi lại ${TOOL} với tiep_phien="${w.sessionId}", tai_khoan=${account.number}. Hoặc rà file dở rồi giao lại.`
@@ -593,11 +892,38 @@ export const register: Register = (on, options) => {
       }
       lines.push('', w.result ?? '(worker không trả kết quả cuối)')
       return { result: lines.join('\n') }
+    } catch (error) {
+      failure = String(error).slice(0, 300)
+      throw error
     } finally {
-      await update($, running, n => Math.max(0, n - 1))
+      liveNodes.delete(nodeId)
+      liveJobs.delete(jobId)
+      // Ném lỗi trước khi ghi trạng thái cuối (spawn, clock, store…): đóng việc là 'err' thay vì để kẹt ở 'run'.
+      // Đã có kết quả cuối mà lần ghi trượt thì ghi lại đúng kết quả đó; chưa có thì đóng là lỗi.
+      if (!isJobDone) {
+        const final = pendingFinal
+        await journal($, (jobs, now) =>
+          patchJobs(jobs, jobId, final ?? { state: 'err', beatAt: now, endedAt: now, result: `Lỗi nội bộ của plugin: ${failure || 'không rõ'}`.slice(0, 600) }),
+        )
+      }
+      if (isCounted) await update($, running, n => Math.max(0, n - 1))
       await refreshStatus($)
       void refreshAccounts($, true) // quota đã đổi sau việc vừa xong; không chờ
+      await update($, tick, n => n + 1) // pane đọc nhật ký từ store (không tự báo vẽ lại)
     }
+  })
+
+  // Tool liệt kê việc đã giao (nhật ký $.store 'jobs'): sau khi mở lại / reload, hoặc khi người dùng hỏi đã làm gì.
+  on('tool.run', { tool: TOOL_LIST_FULL }, async ($, e) => {
+    const input = e as unknown as { chi_gian_doan?: boolean; tat_ca_thu_muc?: boolean }
+    const cwd = String((await $.session.cwd().catch(() => '')) ?? '')
+    const now = await $.clock.now()
+    const jobs = (await readJobs($))
+      .filter(j => j.state !== 'bo-qua' && (input.tat_ca_thu_muc || sameDir(j.cwd, cwd)) && (!input.chi_gian_doan || j.state === 'gian-doan'))
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .slice(0, 20)
+    const scope = `${input.chi_gian_doan ? ' bị gián đoạn' : ''}${input.tat_ca_thu_muc ? ' (mọi thư mục)' : ` (thư mục ${cwd || 'hiện tại'})`}`
+    return { result: jobsReport(jobs, now, scope) }
   })
 
   on('command.run', { command: P }, async ($, e) => {
@@ -610,7 +936,7 @@ export const register: Register = (on, options) => {
       await update($, tree, (t): Record<string, ConductorNode> => {
         const m = t['main']
         return m ? { main: { ...m, steps: [], stepCount: 0 } } : {}
-      })
+      }, { lasts: 'transcript' })
       return { text: 'Đã xoá cây điều phối.' }
     }
     if (arg === 'on' || arg === 'off') {

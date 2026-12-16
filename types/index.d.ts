@@ -62,6 +62,50 @@ export type PrioLevel = 'uu-tien' | 'thuong' | 'khong-dung'
  */
 export type PrioMap = Record<number, PrioLevel>
 
+/**
+ * Trạng thái một việc đã giao: 'run' đang chạy, 'ok' xong, 'err' lỗi, 'hang' bị ngắt (treo / quá trần),
+ * 'gian-doan' bị cắt ngang khi đóng / tải lại cửa sổ, 'bo-qua' người dùng bấm bỏ qua.
+ */
+export type JobState = 'run' | 'ok' | 'err' | 'hang' | 'gian-doan' | 'bo-qua'
+
+/**
+ * Nhật ký một việc `giao_viec`, lưu bền bằng `$.store` (khoá `jobs`, mảng ≤ 60 việc mới nhất, bỏ việc quá 30 ngày)
+ * để mở lại hội thoại cũ vẫn biết việc nào đã làm / dở và còn `workerSession` để làm tiếp.
+ */
+export type ConductorJob = {
+  id: string
+  /** `$.session.id()` của hội thoại giao việc. */
+  convId: string
+  /** Thư mục làm việc lúc giao. */
+  cwd: string
+  title: string
+  /** 600 ký tự đầu của brief (`viec`). */
+  brief: string
+  muc: string
+  model: string
+  /** Số tài khoản cswap. */
+  account: number
+  email?: string
+  choSua: boolean
+  /** session_id của worker (có từ dòng system/init); dùng cho `tiep_phien`. */
+  workerSession?: string
+  state: JobState
+  startedAt: number
+  /** Lần cuối module còn sống và ghi nhận việc này (nhịp 30 giây). */
+  beatAt: number
+  endedAt?: number
+  /** Lúc người dùng bấm "▶ làm tiếp" (cờ chống mở trùng worker); giao_viec làm tiếp thì xoá. */
+  resumeSentAt?: number
+  stepCount: number
+  /** ≤ 5 nhãn bước gần nhất. */
+  lastSteps: string[]
+  /** ≤ 600 ký tự kết quả cuối của worker. */
+  result?: string
+  /** ≤ 20 file đã đổi lúc kết thúc. */
+  changed?: string[]
+  cost?: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     conductor: {
