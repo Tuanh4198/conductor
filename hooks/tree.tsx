@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Hook } from 'claude-code'
 
-import type { ConductorNode, ConductorStep, QuotaAccount } from '../types'
+import type { ConductorNode, ConductorStep, PrioLevel, PrioMap, QuotaAccount } from '../types'
 
 type RenderEvent = Parameters<Hook<'ui.render'>>[1]
 
@@ -14,6 +14,53 @@ export const quotaAt = atom({ plugin: 'conductor', key: 'quotaAt' } as const, 0)
 export const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, '')
 export const quotaBusy = atom({ plugin: 'conductor', key: 'quotaBusy' } as const, false)
 export const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
+
+/** Khoá `$.store` giữ mức ưu tiên tài khoản (bền qua các phiên). */
+export const PRIO_KEY = 'priority'
+const PRIO_NEXT: Record<PrioLevel, PrioLevel> = { thuong: 'uu-tien', 'uu-tien': 'khong-dung', 'khong-dung': 'thuong' }
+const PRIO_LABEL: Record<PrioLevel, string> = { 'uu-tien': '★ ưu tiên', thuong: '· thường', 'khong-dung': '⊘ không dùng' }
+
+/** Đọc mức ưu tiên từ store; lỗi hay dữ liệu lạ thì coi như mọi tài khoản 'thuong'. */
+function parsePrio(raw: unknown): PrioMap {
+  const out: PrioMap = {}
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const n = Number(k)
+      if (Number.isFinite(n) && (v === 'uu-tien' || v === 'khong-dung')) out[n] = v
+    }
+  }
+  return out
+}
+
+export async function readPrio($: EngineInterface): Promise<PrioMap> {
+  try {
+    return parsePrio(await $.store.get(PRIO_KEY))
+  } catch {
+    return {} /* store không đọc được: dùng mặc định */
+  }
+}
+
+/**
+ * Bấm nút: thường → ưu tiên → không dùng → thường. Ghi store rồi vẽ lại pane (store không tự báo vẽ lại).
+ * Ghi có điều kiện theo version (hai cú bấm nhanh, hay hai phiên chung store, không đè mất nhau): ghi trượt thì đọc lại và thử lại, tối đa 5 lần.
+ * Pane của các phiên khác cập nhật ở nhịp tick kế tiếp (~1 phút).
+ */
+export async function cyclePrio($: EngineInterface, n: number): Promise<void> {
+  for (let i = 0; i < 5; i++) {
+    const held = await $.store.get(PRIO_KEY, { isVersioned: true })
+    const map = parsePrio(held?.value)
+    const next = PRIO_NEXT[map[n] ?? 'thuong']
+    if (next === 'thuong') delete map[n]
+    else map[n] = next
+    if (typeof held?.version !== 'number') {
+      await $.store.set(PRIO_KEY, map) // không có version: ghi thường
+      break
+    }
+    const res = await $.store.set(PRIO_KEY, map, { ifVersion: held.version })
+    if (!res || res.isSet !== false) break // ghi trượt (isSet false) mới đọc lại thử tiếp
+  }
+  await update($, tick, c => c + 1)
+}
 
 /** Giới hạn để cây không phình mãi trong phiên dài. */
 const MAX_NODES = 80
@@ -136,6 +183,7 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
   const at = await read($, quotaAt)
   const qErr = await read($, quotaErr)
   const busy = await read($, quotaBusy)
+  const prio = await readPrio($)
   await read($, tick) // đăng ký vẽ lại theo nhịp (việc đang chạy, mỗi phút để "X' trước" tăng)
   const now = await $.clock.now()
 
@@ -151,10 +199,12 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
 
   const card = (n: ConductorNode) => {
     const open = !closed.has(n.id)
+    // Có email (hiện ở dòng mờ bên dưới) thì bỏ "@TK{n}" khỏi tiêu đề; không có email thì giữ.
+    const tk = n.account !== undefined && !cliEmail(n) ? `@TK${n.account}` : ''
     const who =
       n.kind === 'main'
         ? `Điều phối${n.model ? ` · ${n.model}` : ''}`
-        : `${n.kind === 'cli' ? 'CLI' : (n.agentType ?? 'subagent')} · ${n.model || '?'}${n.account !== undefined ? `@TK${n.account}` : ''}`
+        : `${n.kind === 'cli' ? 'CLI' : (n.agentType ?? 'subagent')} · ${n.model || '?'}${tk}`
     const meta = `${open ? '▾' : '▸'} ${n.stepCount} bước · ${fmtDuration((n.endedAt ?? now) - n.startedAt)}${n.cost !== undefined ? ` · ~${n.cost.toFixed(2)} USD` : ''}`
     return (
       <Box key={`card-${n.id}`} flexDirection="column" borderStyle="round" borderColor={COLOR[n.state]} paddingX={1} width={38} flexShrink={0}>
@@ -222,7 +272,7 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
       {accs.map(a => {
         // Khớp pickAccount: thiếu usage hoặc thiếu pct coi như đã dùng 100%.
         const over = !a.hasUsage || (a.h5 ?? 100) >= quotaOpts.max5h || (a.d7 ?? 100) >= quotaOpts.max7d
-        const head = `TK${a.number}${a.active ? '*' : ''}`
+        const level = prio[a.number] ?? 'thuong'
         const body =
           a.status === 'ok'
             ? `5h còn ${left(a.h5)}% · 7d còn ${left(a.d7)}%${a.h5Reset ? `  ↻${fmtReset(a.h5Reset, now)}` : ''}`
@@ -230,19 +280,31 @@ export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: 
               ? 'cần đăng nhập lại'
               : a.status
         const color = a.status !== 'ok' ? 'error' : over ? 'warning' : undefined
-        if (!a.email) {
-          return (
-            <Text key={`acc-${a.number}`} bold={a.active} color={color} wrap="truncate-end">
-              {`${head}  ${body}`}
-            </Text>
-          )
-        }
-        // Có email: dòng 1 là tài khoản (đậm nếu đang đăng nhập), dòng 2 là quota, thụt vào.
+        // Dòng 1: email (không có thì TK{n}; đậm nếu đang đăng nhập) + nút mức ưu tiên; dòng 2: quota, thụt vào.
         return (
           <Box key={`acc-${a.number}`} flexDirection="column" flexShrink={0}>
-            <Text bold={a.active} wrap="truncate-end">
-              {`${head} ${a.email}`}
-            </Text>
+            <Box flexDirection="row" flexShrink={0}>
+              <Box flexShrink={1}>
+                <Text bold={a.active} wrap="truncate-end">
+                  {a.email ?? `TK${a.number}`}
+                </Text>
+              </Box>
+              {a.active && (
+                <Box flexShrink={0}>
+                  <Text dimColor>{' · đang đăng nhập'}</Text>
+                </Box>
+              )}
+              <Box flexShrink={0}>
+                <Text>{'  '}</Text>
+              </Box>
+              <Box flexShrink={0}>
+                <Button key={`prio-${a.number}`} plain onPress={() => void cyclePrio($, a.number).catch(() => undefined)}>
+                  <Text color={level === 'uu-tien' ? 'claude' : undefined} dimColor={level === 'khong-dung'}>
+                    {PRIO_LABEL[level]}
+                  </Text>
+                </Button>
+              </Box>
+            </Box>
             <Text color={color} wrap="truncate-end">
               {`  ${body}`}
             </Text>

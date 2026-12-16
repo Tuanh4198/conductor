@@ -3,6 +3,13 @@ import type { On } from 'claude-code'
 
 const TOOL = 'mcp__conductor__giao_viec'
 let lastEnv: Record<string, string>[] = []
+/** Nội dung `$.store` đặt sẵn cho test kế tiếp (fakeCswap / countingCswap dựng store từ đây rồi xoá). */
+let presetStore: Record<string, unknown> = {}
+const takeStore = () => {
+  const s = presetStore
+  presetStore = {}
+  return s
+}
 
 const ACCOUNTS = (a3: { h5: number; d7: number }, a2 = { h5: 34, d7: 11 }) =>
   JSON.stringify({
@@ -19,6 +26,7 @@ function fakeCswap(on: On, list: string, lines: string[] | 'hang') {
   const spawned: string[][] = []
   const spawnedEnv: Record<string, string>[] = []
   lastEnv = spawnedEnv
+  mock.store(on, takeStore())
   on('ui.status', () => ({ value: undefined }))
   on('process.run', async (_$, e) => {
     if (e.argv[0] === 'cswap') return { value: { exitCode: 0, stdout: list, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -145,6 +153,7 @@ test('worker treo: ngắt sau 5 phút im lặng, trả session_id và file đã 
 test('worker chạy lâu nhưng vẫn hoạt động (20 phút, 4 phút có output một lần) thì không bị ngắt', async ($, on) => {
   mock.env(on, {})
   const clock = mock.clock(on)
+  mock.store(on)
   on('ui.status', () => ({ value: undefined }))
   on('process.run', async () => ({
     value: { exitCode: 0, stdout: ACCOUNTS({ h5: 10, d7: 10 }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
@@ -314,6 +323,7 @@ const T0 = Date.parse('2026-12-15T10:00:00Z')
 /** Giả lập cswap có đếm số lần `list` và có thể báo lỗi. */
 function countingCswap(on: On, list: string) {
   const state = { reads: 0, fail: false, exitCode: 0, list }
+  mock.store(on, takeStore())
   on('ui.status', () => ({ value: undefined }))
   on('command.run', () => ({ text: '' }))
   on('process.run', async (_$, e) => {
@@ -347,14 +357,19 @@ test('pane: danh sách tài khoản với % còn lại, giờ đặt lại; cầ
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /TÀI KHOẢN · cập nhật 0' trước/ })).toBeDefined()
   expect((await ui.find({ key: 'quota-refresh' }))?.type).toBe('Button')
-  // TK2 có email: dòng 1 "TK2* email" (đậm vì đang đăng nhập), dòng 2 thụt vào là quota.
-  expect((await ui.find({ type: 'Text', text: /^TK2\* a@example\.com$/ }))?.props.bold).toBe(true)
+  // TK2 có email: dòng 1 là email (đậm vì đang đăng nhập, kèm "đang đăng nhập" mờ), dòng 2 thụt vào là quota.
+  expect((await ui.find({ type: 'Text', text: /^a@example\.com$/ }))?.props.bold).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /đang đăng nhập/ }))?.props.dimColor).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /TK2/ })).toBeUndefined() // có email thì không hiện TK2
   expect((await ui.find({ type: 'Text', text: /^\s+5h còn 66% · 7d còn 89%$/ }))?.props.color).toBeUndefined()
-  // TK3: 5h dùng 90% ≥ ngưỡng 85% → vàng; đặt lại 20:00Z = 03:00 giờ VN, trong vòng 24 giờ nên chỉ có HH:mm.
-  const tk3 = await ui.find({ type: 'Text', text: /^TK3  5h còn 10% · 7d còn 80%  ↻03:00$/ })
+  // TK3 không có email: dòng 1 là "TK3". 5h dùng 90% ≥ ngưỡng 85% → vàng; đặt lại 20:00Z = 03:00 giờ VN, trong vòng 24 giờ nên chỉ có HH:mm.
+  expect(await ui.find({ type: 'Text', text: /^TK3$/ })).toBeDefined()
+  const tk3 = await ui.find({ type: 'Text', text: /^\s+5h còn 10% · 7d còn 80%  ↻03:00$/ })
   expect(tk3?.props.color).toBe('warning')
-  const tk4 = await ui.find({ type: 'Text', text: /^TK4  cần đăng nhập lại$/ })
+  expect(await ui.find({ type: 'Text', text: /^TK4$/ })).toBeDefined()
+  const tk4 = await ui.find({ type: 'Text', text: /^\s+cần đăng nhập lại$/ })
   expect(tk4?.props.color).toBe('error')
+  expect((await ui.find({ key: 'prio-2' }))?.type).toBe('Button')
   await ui.unmount()
 })
 
@@ -412,7 +427,7 @@ test('JSON hợp lệ nhưng không có accounts: ghi quotaErr, giữ dữ liệ
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota: .*accounts/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^TK3  5h còn 60%/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn 60%/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -432,17 +447,118 @@ test('session.start lần hai huỷ hẹn giờ cũ: mỗi phút chỉ một l�
   expect(st.reads - base).toBe(3)
 })
 
-test('thẻ CLI có dòng mờ email của tài khoản worker', async ($, on) => {
+test('thẻ CLI có email thì tiêu đề không còn @TK, kèm dòng mờ email của tài khoản worker', async ($, on) => {
   treeBase(on, false)
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
   await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 2, tool_use_id: 'tu-e' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /✓ CLI · haiku@TK2/ })).toBeDefined()
-  // Regex chỉ khớp dòng email trong thẻ CLI (không khớp dòng tài khoản "TK2* a@example.com").
-  const mail = await ui.find({ type: 'Text', text: /^a@example\.com$/ })
-  expect(mail).toBeDefined()
-  expect(mail?.props.dimColor).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /^✓ CLI · haiku$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /@TK/ })).toBeUndefined()
+  // Email xuất hiện ở danh sách tài khoản (đậm) và ở thẻ CLI (mờ).
+  const mails = await ui.findAll({ type: 'Text', text: /^a@example\.com$/ })
+  expect(mails.some(m => m.props.dimColor === true)).toBe(true)
   await ui.unmount()
+})
+
+// ---- Mức ưu tiên tài khoản ----
+
+test('pane: bấm prio-2 xoay thường → ưu tiên → không dùng → thường, và được lưu (mở lại vẫn giữ)', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  await status($)
+  const label = async (ui: { find: (q: never) => Promise<unknown> }, re: RegExp) => ui.find({ type: 'Button', key: 'prio-2', text: re } as never)
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await label(ui, /· thường/)).toBeDefined()
+  await ui.press({ key: 'prio-2' })
+  await clock.settle()
+  expect(await label(ui, /★ ưu tiên/)).toBeDefined()
+  await ui.unmount()
+  // Mở lại pane: mức đọc từ store chứ không phải từ bộ nhớ của pane cũ.
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await label(ui, /★ ưu tiên/)).toBeDefined()
+  await ui.press({ key: 'prio-2' })
+  await clock.settle()
+  expect(await label(ui, /⊘ không dùng/)).toBeDefined()
+  await ui.press({ key: 'prio-2' })
+  await clock.settle()
+  expect(await label(ui, /· thường/)).toBeDefined()
+  await ui.unmount()
+})
+
+test('giao_viec: tài khoản "ưu tiên" được chọn trước dù dùng nhiều hơn tài khoản thường (còn dưới ngưỡng)', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  presetStore = { priority: { '3': 'uu-tien' } }
+  // TK3 dùng 70% (dưới ngưỡng 85%), TK2 chỉ dùng 34% → không ưu tiên thì chọn TK2.
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 70, d7: 20 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3'])
+  expect(t).toContain('tài khoản 3: ưu tiên')
+})
+
+test('giao_viec: ưu tiên nhưng quá ngưỡng thì rơi xuống tài khoản thường; lý do ghi email và điểm phạt', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  presetStore = { priority: { '3': 'uu-tien' } }
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '2'])
+  expect(t).toContain('tài khoản 2 (a@example.com): thường · ít dùng nhất')
+  expect(t).toContain('đang đăng nhập bị cộng 15')
+  expect(t).toContain('(tài khoản ưu tiên đã quá ngưỡng)')
+})
+
+test('giao_viec: tài khoản ưu tiên còn dưới ngưỡng thì lý do không có ghi chú "đã quá ngưỡng"', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  presetStore = { priority: { '3': 'uu-tien' } }
+  fakeCswap(on, ACCOUNTS({ h5: 70, d7: 20 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(t).not.toContain('đã quá ngưỡng')
+})
+
+test('/conductor status ghi mức ưu tiên của từng tài khoản (thường không ghi gì)', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = { priority: { '2': 'uu-tien', '3': 'khong-dung' } }
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  const text = ((await status($)) as { text: string }).text
+  expect(text).toContain('Tài khoản 2 (a@example.com) · đang đăng nhập · ưu tiên:')
+  expect(text).toContain('Tài khoản 3 · không dùng:')
+  expect(text).toContain('Tài khoản 4: ') // thường: không thêm gì
+})
+
+test('giao_viec: tài khoản "không dùng" không bao giờ được chọn dù ít dùng nhất', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  presetStore = { priority: { '3': 'khong-dung' } }
+  // TK3 ít dùng nhất (10%) nhưng bị loại → chọn TK2.
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '2'])
+})
+
+test('giao_viec: mọi tài khoản dùng được đều "không dùng" → Không giao được, nêu lý do', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  presetStore = { priority: { '2': 'khong-dung', '3': 'khong-dung' } }
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [])
+  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(spawned.length).toBe(0)
+  expect(t).toContain('Không giao được')
+  expect(t).toContain('không dùng')
+})
+
+test('giao_viec: chỉ định tai_khoan thì bỏ qua mức ưu tiên', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  presetStore = { priority: { '3': 'khong-dung' } }
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 3 } as never))
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3'])
+  expect(t).toContain('chỉ định tài khoản 3')
+  expect(t).toContain('(đang đặt không dùng, vẫn giao vì chỉ định)')
 })
 
 test('cswap thoát mã 1 nhưng có JSON hợp lệ: vẫn đọc được dữ liệu, không báo lỗi', async ($, on) => {
@@ -452,7 +568,7 @@ test('cswap thoát mã 1 nhưng có JSON hợp lệ: vẫn đọc được dữ 
   st.exitCode = 1
   await status($)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /^TK3  5h còn 60%/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn 60%/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota/ })).toBeUndefined()
   await ui.unmount()
 })
@@ -468,7 +584,8 @@ test('pct null: pane hiện "?" chứ không phải "còn 100%"', async ($, on) 
   )
   await status($)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /^TK2\*  5h còn \?% · 7d còn 89%/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^TK2$/ })).toBeDefined() // không có email: dòng 1 là TK2
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn \?% · 7d còn 89%/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /còn 100%/ })).toBeUndefined()
   await ui.unmount()
 })
@@ -483,6 +600,6 @@ test('cswap lỗi: giữ dữ liệu cũ và hiện dòng lỗi', async ($, on) 
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota: .*cswap hỏng/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^TK3  5h còn 60%/ })).toBeDefined() // số liệu cũ vẫn còn
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn 60%/ })).toBeDefined() // số liệu cũ vẫn còn
   await ui.unmount()
 })

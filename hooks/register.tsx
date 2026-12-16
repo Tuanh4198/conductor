@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { ConductorNode, QuotaAccount } from '../types'
-import { PANE, addNode, addStep, endNode, endStep, ensureMain, nodeByToolUse, renderPane, stepLabel } from './tree.tsx'
+import type { ConductorNode, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import { PANE, addNode, addStep, endNode, endStep, ensureMain, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
 
 type Api = EngineInterface
 
@@ -101,31 +101,57 @@ type RawAccount = {
 }
 type Account = QuotaAccount
 
-/** Chọn tài khoản còn nhiều quota nhất; trả lý do khi không có. */
-function pickAccount(accounts: Account[], forced?: number): { account?: Account; why: string } {
+/** Thứ tự nhóm khi chọn: ưu tiên trước, thường sau ('khong-dung' bị loại trước đó). */
+const TIER: Record<PrioLevel, number> = { 'uu-tien': 0, thuong: 1, 'khong-dung': 2 }
+
+/** "tài khoản 2 (email)"; không có email thì "tài khoản 2". */
+const named = (n: number, email?: string) => `tài khoản ${n}${email ? ` (${email})` : ''}`
+
+/**
+ * Chọn tài khoản: bỏ 'khong-dung' và tài khoản quá ngưỡng; nhóm 'uu-tien' trước 'thuong',
+ * trong nhóm lấy tài khoản ít dùng nhất (điểm = max(5 giờ, 7 ngày) + phạt nếu đang đăng nhập).
+ * Chỉ định `forced` thì bỏ qua mức ưu tiên (vẫn phải dùng được). Trả lý do khi không có.
+ */
+function pickAccount(accounts: Account[], forced?: number, prio: PrioMap = {}): { account?: Account; why: string } {
   const usable = accounts.filter(a => a.status === 'ok' && a.hasUsage)
   if (forced !== undefined) {
     const a = usable.find(x => x.number === forced)
     return a
-      ? { account: a, why: `chỉ định tài khoản ${forced}` }
-      : { why: `tài khoản ${forced} không dùng được (chưa đăng nhập hoặc thiếu số liệu quota)` }
+      ? { account: a, why: `chỉ định ${named(forced, a.email)}${prio[forced] === 'khong-dung' ? ' (đang đặt không dùng, vẫn giao vì chỉ định)' : ''}` }
+      : { why: `${named(forced, accounts.find(x => x.number === forced)?.email)} không dùng được (chưa đăng nhập hoặc thiếu số liệu quota)` }
   }
-  const scored = usable
+  const allowed = usable.filter(a => (prio[a.number] ?? 'thuong') !== 'khong-dung')
+  const skipped = usable.length - allowed.length
+  if (!allowed.length) {
+    return {
+      why: usable.length
+        ? 'mọi tài khoản dùng được đều đặt "không dùng" (bấm nút mức ưu tiên trong pane để đổi)'
+        : 'không có tài khoản nào dùng được (chưa đăng nhập hoặc thiếu số liệu quota)',
+    }
+  }
+  const scored = allowed
     .map(a => {
       const h5 = a.h5 ?? 100
       const d7 = a.d7 ?? 100
-      return { a, h5, d7, score: Math.max(h5, d7) + (a.active ? CFG.activePenalty : 0) }
+      return { a, h5, d7, level: prio[a.number] ?? 'thuong', score: Math.max(h5, d7) + (a.active ? CFG.activePenalty : 0) }
     })
     .filter(x => x.h5 < CFG.max5h && x.d7 < CFG.max7d)
-    .sort((x, y) => x.score - y.score)
+    .sort((x, y) => TIER[x.level] - TIER[y.level] || x.score - y.score)
   const best = scored[0]
-  if (best) return { account: best.a, why: `tài khoản ${best.a.number}: 5 giờ ${best.h5}%, 7 ngày ${best.d7}%` }
-  const resets = usable
+  if (best) {
+    const quota = `5 giờ ${best.h5}%, 7 ngày ${best.d7}%`
+    const reason = best.level === 'uu-tien' ? `ưu tiên · ${quota}` : `thường · ít dùng nhất · ${quota}`
+    const penalty = best.a.active ? ` (đang đăng nhập bị cộng ${CFG.activePenalty})` : ''
+    // Người được chọn là 'thuong' mà trong nhóm có tài khoản ưu tiên: các tài khoản đó chắc chắn đã quá ngưỡng.
+    const prioOver = best.level === 'thuong' && allowed.some(a => prio[a.number] === 'uu-tien') ? ' (tài khoản ưu tiên đã quá ngưỡng)' : ''
+    return { account: best.a, why: `${named(best.a.number, best.a.email)}: ${reason}${penalty}${prioOver}` }
+  }
+  const resets = allowed
     .map(a => a.h5Reset)
     .filter((x): x is string => !!x)
     .sort()
   return {
-    why: `mọi tài khoản đã quá ngưỡng (5 giờ ${CFG.max5h}%, 7 ngày ${CFG.max7d}%)${resets[0] ? `; đặt lại sớm nhất: ${resets[0]}` : ''}`,
+    why: `mọi tài khoản có thể giao đã quá ngưỡng (5 giờ ${CFG.max5h}%, 7 ngày ${CFG.max7d}%)${skipped ? `; ${skipped} tài khoản đặt "không dùng"` : ''}${resets[0] ? `; đặt lại sớm nhất: ${resets[0]}` : ''}`,
   }
 }
 
@@ -517,7 +543,7 @@ export const register: Register = (on, options) => {
 
     const err = await refreshAccounts($, true)
     if (err) return text(`Không đọc được quota từ cswap: ${err}`)
-    const { account, why } = pickAccount(await read($, accounts), input.tai_khoan)
+    const { account, why } = pickAccount(await read($, accounts), input.tai_khoan, await readPrio($))
     if (!account) return text(`Không giao được: ${why}. Tự làm bằng subagent, hạ mức, hoặc chờ quota.`)
 
     const argv = ['cswap', 'run', String(account.number), '--', '-p', '--model', model, '--output-format', 'stream-json', '--verbose']
@@ -596,10 +622,12 @@ export const register: Register = (on, options) => {
     }
     const [en, d, n] = [await read($, enabled), await read($, dirty), await read($, running)]
     const err = await refreshAccounts($, true)
+    const prio = await readPrio($)
+    const levelText = (num: number) => (prio[num] === 'uu-tien' ? ' · ưu tiên' : prio[num] === 'khong-dung' ? ' · không dùng' : '')
     let quota = (await read($, accounts))
       .map(
         a =>
-          `- Tài khoản ${a.number}${a.email ? ` ${a.email}` : ''}${a.active ? ' (đang đăng nhập)' : ''}: ${
+          `- ${named(a.number, a.email).replace(/^t/, 'T')}${a.active ? ' · đang đăng nhập' : ''}${levelText(a.number)}: ${
             a.status === 'ok' && a.hasUsage
               ? `5 giờ ${a.h5 ?? '?'}%, 7 ngày ${a.d7 ?? '?'}%`
               : `không dùng được (${a.status})`

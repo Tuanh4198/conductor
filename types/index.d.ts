@@ -50,6 +50,18 @@ export type QuotaAccount = {
   d7Reset?: string
 }
 
+/**
+ * Mức ưu tiên giao việc của một tài khoản cswap (người dùng bấm trong pane):
+ * 'uu-tien' được chọn trước, 'thuong' mặc định, 'khong-dung' không bao giờ tự giao.
+ */
+export type PrioLevel = 'uu-tien' | 'thuong' | 'khong-dung'
+
+/**
+ * Bản đồ số tài khoản → mức ưu tiên, lưu bền qua các phiên bằng `$.store` (khoá `priority`).
+ * Chỉ giữ mức khác 'thuong'; thiếu = 'thuong'. (JSON lưu khoá là chuỗi.)
+ */
+export type PrioMap = Record<number, PrioLevel>
+
 declare module 'claude-code' {
   interface PluginState {
     conductor: {

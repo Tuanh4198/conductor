@@ -21,16 +21,16 @@ Pane:
 ```
 CONDUCTOR · 2 đang chạy · 4 việc
 TÀI KHOẢN · cập nhật 2' trước ↻
-TK2* a@example.com                          (đậm: đang đăng nhập)
+a@example.com · đang đăng nhập  ★ ưu tiên   (đậm: đang đăng nhập; bấm nút để đổi mức)
   5h còn 84% · 7d còn 86%  ↻03:00
-TK3 b@example.com
+b@example.com  · thường
   5h còn 10% · 7d còn 80%  ↻04:30           (vàng: quá ngưỡng)
-TK4 c@example.com
+TK4  ⊘ không dùng                           (không có email thì hiện TK{số})
   cần đăng nhập lại                         (đỏ)
 ╭ ● Điều phối · opus ──╮──┬─▶ ╭ ✓ conductor:search · haiku ╮
 │ ▾ 3 bước · 4'10      │  │   │ Tìm nơi gọi om-order        │
 ╰──────────────────────╯  │   ╰─────────────────────────────╯
-                          ├─▶ ╭ ● CLI · sonnet@TK2 ─────────╮──▶ ╭ ● conductor:search · haiku ╮
+                          ├─▶ ╭ ● CLI · sonnet ─────────────╮──▶ ╭ ● conductor:search · haiku ╮
                           │   │ Sửa API om-order            │    ╰─────────────────────────────╯
                           │   │ a@example.com               │
                           │   │ ▾ 7 bước · 6'02 · ~0.12 USD │
@@ -39,6 +39,18 @@ TK4 c@example.com
                           │   ╰─────────────────────────────╯
                           └─▶ ╭ ○ conductor:reviewer · opus ╮ …
 ```
+
+Thẻ CLI hiện email tài khoản ở dòng mờ; tiêu đề chỉ có `@TK{số}` khi tài khoản không có email.
+
+## Chọn tài khoản khi giao việc
+
+1. Loại tài khoản không dùng được (chưa đăng nhập, thiếu số liệu), tài khoản đặt **không dùng**, và tài khoản đã quá ngưỡng `max5h` / `max7d`.
+2. Xếp theo nhóm: **ưu tiên** trước, **thường** sau.
+3. Trong nhóm, chọn tài khoản **ít dùng nhất**: điểm = max(% 5 giờ, % 7 ngày). Tài khoản đang đăng nhập bị cộng `activePenalty` (mặc định 15) để dành quota cho phiên chính.
+4. Không còn tài khoản nào → `giao_viec` báo "Không giao được" kèm lý do (quá ngưỡng, hoặc đều đặt không dùng).
+5. Chỉ định `tai_khoan` thì dùng đúng tài khoản đó, bỏ qua mức ưu tiên (vẫn phải dùng được).
+
+Đặt mức ưu tiên: bấm nút cuối dòng 1 của từng tài khoản trong pane, mỗi lần bấm đổi vòng **· thường → ★ ưu tiên → ⊘ không dùng → · thường**. Mức lưu bằng `$.store` của plugin, giữ qua các phiên. Kết quả `giao_viec` ghi lý do chọn, ví dụ `tài khoản 2 (a@example.com): ưu tiên · 5 giờ 45%, 7 ngày 23%`.
 
 Worker (`agents/`):
 
