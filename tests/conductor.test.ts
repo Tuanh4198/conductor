@@ -1237,26 +1237,24 @@ test('bản trên GitHub cũ hơn: không có nút', async ($, on) => {
   await ui.unmount()
 })
 
-// Không `advance` qua 6 giờ (hẹn giờ 5 s / 30 s / 60 s sẽ bắn hàng nghìn lần): đặt sẵn mốc kiểm trong store.
-test('kiểm cách đây 1 giờ: không hỏi GitHub, dùng bản đã lưu để hiện nút', async ($, on) => {
-  presetStore = { updateCheckAt: T0 - 3_600_000, latestVersion: '0.7.0' }
-  const { clock, seen } = updateSetup(on, '0.6.0', '0.9.0')
-  await startSession($)
-  await clock.settle()
-  expect(seen.fetches).toBe(0)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0/ })).toBeDefined() // bản đã lưu, không phải 0.9.0
-  await ui.unmount()
-})
-
-test('kiểm cách đây 7 giờ: hỏi lại GitHub một lần và dùng bản mới', async ($, on) => {
-  presetStore = { updateCheckAt: T0 - 7 * 3_600_000, latestVersion: '0.6.5' }
+test('mỗi lần session.start hỏi GitHub một lần (2 session.start → 2 fetch)', async ($, on) => {
   const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
   await startSession($)
   await clock.settle()
   expect(seen.fetches).toBe(1)
+  await startSession($)
+  await clock.settle()
+  expect(seen.fetches).toBe(2)
+})
+
+test('mạng lỗi: dùng bản đã lưu trong store để hiện nút, không lỗi', async ($, on) => {
+  presetStore = { latestVersion: '0.7.0' }
+  const { clock, seen } = updateSetup(on, '0.6.0', '')
+  await startSession($)
+  await clock.settle()
+  expect(seen.fetches).toBe(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0/ })).toBeDefined() // bản đã lưu
   await ui.unmount()
 })
 

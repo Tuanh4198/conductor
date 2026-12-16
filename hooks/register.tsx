@@ -279,9 +279,7 @@ async function refreshAccounts($: Api, force = false): Promise<string> {
 // ---- Cập nhật plugin: so bản đang cài với bản trên GitHub ----
 
 const REMOTE_MANIFEST = 'https://raw.githubusercontent.com/Tuanh4198/conductor/main/.claude-plugin/plugin.json'
-const UPDATE_CHECK_MS = 6 * 3_600_000
-/** Khoá `$.store`: lần kiểm gần nhất (ms) và bản mới nhất đã biết. */
-const UPDATE_AT_KEY = 'updateCheckAt'
+/** Khoá `$.store`: bản mới nhất đã biết (dự phòng khi mạng lỗi). */
 const UPDATE_VER_KEY = 'latestVersion'
 
 /** Chỉ phần x.y.z đầu chuỗi; không khớp thì '' (coi như không biết, không có bản mới). */
@@ -297,10 +295,10 @@ const versionOf = (text: string): string => {
 }
 
 /**
- * Đọc bản đang cài (plugin.json) và bản mới nhất trên GitHub, ghi vào atom. Hỏi mạng tối đa mỗi 6 giờ (trừ `force`),
- * giữa hai lần dùng giá trị trong `$.store`. Không bao giờ throw: lỗi (offline, store hỏng…) thì giữ những gì đã biết.
+ * Đọc bản đang cài (plugin.json) và bản mới nhất trên GitHub, ghi vào atom. Mỗi lần gọi là một lần hỏi mạng;
+ * mạng lỗi thì dùng giá trị đã lưu trong `$.store`. Không bao giờ throw: lỗi (offline, store hỏng…) thì giữ những gì đã biết.
  */
-async function checkUpdate($: Api, force = false): Promise<void> {
+async function checkUpdate($: Api): Promise<void> {
   try {
     const cur = versionOf(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`))
     if (cur) await update($, curVersion, () => cur)
@@ -310,16 +308,11 @@ async function checkUpdate($: Api, force = false): Promise<void> {
   let latest = ''
   try {
     latest = semverOf(String((await $.store.get(UPDATE_VER_KEY)) ?? ''))
-    const now = await $.clock.now()
-    const at = Number(await $.store.get(UPDATE_AT_KEY)) || 0
-    if (force || !latest || !at || now < at || now - at >= UPDATE_CHECK_MS) {
-      const r = await $.http.fetch(REMOTE_MANIFEST, { timeoutMs: 15_000 })
-      const v = r.ok ? versionOf(r.text) : ''
-      if (v) {
-        latest = v
-        await $.store.set(UPDATE_VER_KEY, v)
-        await $.store.set(UPDATE_AT_KEY, now)
-      }
+    const r = await $.http.fetch(REMOTE_MANIFEST, { timeoutMs: 15_000 })
+    const v = r.ok ? versionOf(r.text) : ''
+    if (v) {
+      latest = v
+      await $.store.set(UPDATE_VER_KEY, v)
     }
   } catch {
     /* offline hay bị chặn: dùng bản đã lưu (nếu có) */
@@ -717,7 +710,7 @@ export const register: Register = (on, options) => {
     await syncJobs($, { cwd: e.cwd, notify: true })
     await refreshStatus($)
     void refreshAccounts($, true)
-    void checkUpdate($) // đã là phiên chính (worker thoát sớm ở đầu hook); mạng tối đa 6 giờ một lần
+    void checkUpdate($) // đã là phiên chính (worker thoát sớm ở đầu hook); mỗi phiên mở hỏi mạng một lần
     if (CFG.openPanel) void $.ui.open({ id: PANE, title: 'Conductor' }).catch(() => undefined)
     // Mỗi session.start đăng ký lại: huỷ hẹn giờ cũ trước để không chồng.
     for (const h of timers.splice(0)) {
@@ -1167,7 +1160,7 @@ export const register: Register = (on, options) => {
       return { text: n ? `Đã dọn ${n} việc xong khỏi cây (giữ việc đang chạy / lỗi / treo và nhánh cha của chúng).` : 'Không có việc xong nào để dọn.' }
     }
     if (arg === 'update') {
-      await checkUpdate($, true)
+      await checkUpdate($)
       const [cur, latest] = [await read($, curVersion), await read($, latestVersion)]
       if (!isNewer(latest, cur)) return { text: `Đang dùng bản ${cur || '?'}${latest ? `, bản mới nhất ${latest}` : ' (không kiểm được bản mới nhất)'}: không có bản mới.` }
       return { text: (await runUpdate($)) ? `Đã cập nhật lên ${latest}. Reload Window để áp dụng.` : 'Cập nhật không thành công (xem thông báo lỗi).' }

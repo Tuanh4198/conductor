@@ -74,7 +74,7 @@ Tool `cho_tra_loi` (`them?: string[]`, `xong?: string[]`, `xoa_het?: boolean`), 
 
 ## Cập nhật plugin
 
-- Lúc `session.start` (phiên chính, không phải worker) plugin đọc bản đang cài (`.claude-plugin/plugin.json`) và hỏi bản mới nhất ở `raw.githubusercontent.com/Tuanh4198/conductor/main/.claude-plugin/plugin.json`; hỏi mạng tối đa **6 giờ một lần** (`$.store` khoá `updateCheckAt`, `latestVersion`).
+- Lúc `session.start` (phiên chính, không phải worker) plugin đọc bản đang cài (`.claude-plugin/plugin.json`) và hỏi bản mới nhất ở `raw.githubusercontent.com/Tuanh4198/conductor/main/.claude-plugin/plugin.json`; kiểm khi mở phiên (mỗi lần mở một lần hỏi mạng, không đệm theo giờ; mạng lỗi thì dùng bản đã lưu ở `$.store` khoá `latestVersion`).
 - Có bản mới hơn (so semver) thì hàng `CONDUCTOR` hiện **⬆ Cập nhật bản x.y.z**; không có thì chỉ hiện mờ `· bản x.y.z`.
 - Bấm nút (hoặc gõ `/conductor update`) chạy `claude plugin marketplace update conductor` rồi `claude plugin update conductor@conductor` (mỗi lệnh tối đa 120 giây), hiện "đang cập nhật…". Xong: toast "Đã cập nhật lên x.y.z — Reload Window để áp dụng" và nút đổi thành `↻ Reload để áp dụng`; lỗi: toast lỗi ngắn, nút còn để thử lại.
 
