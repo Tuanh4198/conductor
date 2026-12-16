@@ -15,7 +15,7 @@ Việc có thể giao cho các tài khoản Claude khác (quản lý bằng `csw
 | Nhắc review | Hết lượt mà còn code chưa review (`giao_viec` `loai='review'`, hoặc `conductor:reviewer` khi không giao được) thì tự gửi lượt nhắc (tối đa 2 lần) |
 | Pane cây điều phối | Cây ngang trái → phải: phiên điều phối → worker CLI / subagent → subagent con; mỗi thẻ có model, tài khoản, trạng thái, thời gian, chi phí ước tính và các bước (thu gọn / mở được) |
 | Mở lại / reload | Cây giữ theo hội thoại, nhật ký việc đã giao trong `$.store`, nút ▶ làm tiếp, tool `viec_da_giao` (xem mục "Mở lại / reload") |
-| Lệnh `/conductor panel \| status \| on \| off \| clear \| don \| update` | Mở pane, xem quota, bật/tắt, xoá cây, dọn việc xong, cập nhật |
+| Lệnh `/conductor panel \| status \| on \| off \| clear \| don \| update \| reload` | Mở pane, xem quota, bật/tắt, xoá cây, dọn việc xong, cập nhật (tự nạp lại), nạp lại plugin |
 | Khối VIỆC CHỜ | Todo list của điều phối, câu hỏi chờ người dùng, việc gián đoạn (xem mục "Dọn việc xong và VIỆC CHỜ") |
 
 Pane:
@@ -76,7 +76,7 @@ Tool `cho_tra_loi` (`them?: string[]`, `xong?: string[]`, `xoa_het?: boolean`), 
 
 - Lúc `session.start` (phiên chính, không phải worker) plugin đọc bản đang cài (`.claude-plugin/plugin.json`) và hỏi bản mới nhất ở `raw.githubusercontent.com/Tuanh4198/conductor/main/.claude-plugin/plugin.json`; kiểm khi mở phiên (mỗi lần mở một lần hỏi mạng, không đệm theo giờ; mạng lỗi thì dùng bản đã lưu ở `$.store` khoá `latestVersion`).
 - Có bản mới hơn (so semver) thì hàng `CONDUCTOR` hiện **⬆ Cập nhật bản x.y.z**; không có thì chỉ hiện mờ `· bản x.y.z`.
-- Bấm nút (hoặc gõ `/conductor update`) chạy `claude plugin marketplace update conductor` rồi `claude plugin update conductor@conductor` (mỗi lệnh tối đa 120 giây), hiện "đang cập nhật…". Xong: toast "Đã cập nhật lên x.y.z — Reload Window để áp dụng" và nút đổi thành `↻ Reload để áp dụng`; lỗi: toast lỗi ngắn, nút còn để thử lại.
+- Bấm nút (hoặc gõ `/conductor update`) chạy `claude plugin marketplace update conductor` rồi `claude plugin update conductor@conductor` (mỗi lệnh tối đa 120 giây), hiện "đang cập nhật…". Xong: toast "Đã cập nhật lên x.y.z, đang nạp lại plugin…" và plugin tự chạy lệnh built-in `/reload-plugins` (`$.command.run({ command: 'reload-plugins' })`), không cần Reload Window. Nếu nạp lại bị từ chối / lỗi: nút đổi thành `↻ Reload để áp dụng` (bấm để gọi lại `/reload-plugins`; vẫn lỗi thì toast hướng dẫn Reload Window hoặc mở phiên mới). Cập nhật lỗi: toast lỗi ngắn, nút còn để thử lại. `/conductor reload` chỉ nạp lại plugin.
 
 ## Tiết kiệm token tài khoản điều phối
 

@@ -1177,14 +1177,29 @@ test('tool.call giao_viec loai=review không giao được (mọi tài khoản q
 // ---- Cập nhật plugin ----
 
 /** Phiên có kiểm bản: plugin.json đang cài là `local`, bản trên GitHub là `remote` (rỗng = tải lỗi 404). */
-function updateSetup(on: On, local: string, remote: string) {
+function updateSetup(on: On, local: string, remote: string, opts: { hangSpawn?: boolean } = {}) {
   mock.env(on, {})
   const clock = mock.clock(on, { now: T0 })
   mock.store(on, takeStore())
-  const seen = { cmds: [] as string[][], fetches: 0, toasts: [] as string[], failClaude: false }
+  const seen = { cmds: [] as string[][], fetches: 0, toasts: [] as string[], failClaude: false, reloads: 0, failReload: false, installed: local, spawned: 0 }
+  // Mọi stand-in phải đăng ký TRƯỚC lần đầu test gọi $: fs.read đọc từ biến `seen.installed`, spawn treo khi cần worker "đang chạy".
+  if (opts.hangSpawn) {
+    on('process.spawn', async function* () {
+      seen.spawned++
+      yield { stream: 'stdout' as const, text: '{"type":"system","subtype":"init","session_id":"s-run"}\n' }
+      await new Promise(() => undefined)
+      return { value: { code: 0, signal: null } }
+    })
+  }
+  // Lệnh built-in /reload-plugins (khác hook command.run của chính plugin cho 'conductor').
+  on('command.run', { command: 'reload-plugins' }, () => {
+    seen.reloads++
+    if (seen.failReload) throw new Error('bị từ chối')
+    return { text: '' }
+  })
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', (_$, e) => (seen.toasts.push(e.text), { value: undefined }))
-  on('fs.read', () => ({ value: JSON.stringify({ name: 'conductor', version: local }) }) as never)
+  on('fs.read', () => ({ value: JSON.stringify({ name: 'conductor', version: seen.installed }) }) as never)
   on('http.fetch', () => {
     seen.fetches++
     return { value: remote ? { status: 200, ok: true, headers: {}, text: JSON.stringify({ version: remote }) } : { status: 404, ok: false, headers: {}, text: 'Not Found' } } as never
@@ -1258,7 +1273,7 @@ test('mạng lỗi: dùng bản đã lưu trong store để hiện nút, không 
   await ui.unmount()
 })
 
-test('bấm ⬆ Cập nhật chạy đúng hai lệnh claude plugin, toast nhắc Reload, nút đổi thành "↻ Reload để áp dụng"', async ($, on) => {
+test('bấm ⬆ Cập nhật chạy đúng hai lệnh claude plugin, tự gọi reload-plugins, toast "đang nạp lại plugin"', async ($, on) => {
   const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
   await startSession($)
   await clock.settle()
@@ -1270,10 +1285,144 @@ test('bấm ⬆ Cập nhật chạy đúng hai lệnh claude plugin, toast nhắ
     ['claude', 'plugin', 'marketplace', 'update', 'conductor'],
     ['claude', 'plugin', 'update', 'conductor@conductor'],
   ])
-  expect(seen.toasts.some(t => t.includes('Đã cập nhật lên 0.7.0') && t.includes('Reload Window'))).toBe(true)
+  expect(seen.toasts.some(t => t.includes('Đã cập nhật lên 0.7.0') && t.includes('đang nạp lại plugin'))).toBe(true)
+  expect(seen.reloads).toBe(1)
   expect(await ui.find({ key: 'update' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /↻ Reload để áp dụng/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('reload-plugins lỗi sau cập nhật: nút thật key "reload"; bấm gọi lại, lỗi nữa thì toast hướng dẫn Reload Window', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
+  seen.failReload = true
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'update' })
+  await clock.settle()
+  expect(seen.reloads).toBe(1)
+  expect((await ui.find({ key: 'reload' }))?.type).toBe('Button')
+  await ui.press({ key: 'reload' })
+  await clock.settle()
+  expect(seen.reloads).toBe(2)
+  expect(seen.toasts.some(t => t.includes('Không tự nạp lại được') && t.includes('Developer: Reload Window'))).toBe(true)
+  seen.failReload = false
+  await ui.press({ key: 'reload' })
+  await clock.settle()
+  expect(seen.reloads).toBe(3)
+  await ui.unmount()
+})
+
+/** Cho một worker treo chạy trong phiên (atom `running` = 1). */
+async function startHangingWorker($: { tool: { run: (x: never) => Promise<unknown> } }, seen: { spawned: number }, clock: { advance: (ms: number) => Promise<unknown> }) {
+  // Worker treo suốt test; lời gọi bị huỷ lúc dọn môi trường thì không được thành rejection không ai xử lý.
+  void $.tool.run({ tool: TOOL, viec: 'việc dài', muc: 'nhe', cho_sua: false } as never).catch(() => undefined)
+  for (let i = 0; i < 20 && !seen.spawned; i++) await clock.advance(0)
+  for (let i = 0; i < 5; i++) await clock.advance(0) // để running tăng xong
+  expect(seen.spawned).toBe(1)
+}
+
+test('cập nhật khi còn worker chạy: không gọi reload-plugins, toast báo số việc, nút ↻ Reload vẫn còn', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0', { hangSpawn: true })
+  await startSession($)
+  await clock.settle()
+  await startHangingWorker($, seen, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'update' })
+  await clock.settle()
+  expect(seen.reloads).toBe(0)
+  expect(seen.toasts.some(t => t.includes('Đã cập nhật lên 0.7.0') && t.includes('Còn 1 việc đang chạy') && t.includes('bấm ↻ Reload khi xong'))).toBe(true)
+  expect((await ui.find({ key: 'reload' }))?.type).toBe('Button')
+  await ui.unmount()
+})
+
+test('còn worker chạy: bấm ↻ Reload lần đầu chỉ cảnh báo, lần hai trong 10 giây mới reload; quá 10 giây thì cảnh báo lại', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0', { hangSpawn: true })
+  await startSession($)
+  await clock.settle()
+  await startHangingWorker($, seen, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'update' })
+  await clock.settle()
+  await ui.press({ key: 'reload' })
+  await clock.settle()
+  expect(seen.reloads).toBe(0)
+  expect(seen.toasts.some(t => t.includes('reload sẽ dừng chúng') && t.includes('10 giây'))).toBe(true)
+  await ui.press({ key: 'reload' })
+  await clock.settle()
+  expect(seen.reloads).toBe(1)
+  await ui.unmount()
+})
+
+test('/conductor reload khi còn worker: trả cảnh báo, không reload; /conductor reload ngay thì reload', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0', { hangSpawn: true })
+  await startSession($)
+  await clock.settle()
+  await startHangingWorker($, seen, clock)
+  const r = (await $.command.run({ command: 'conductor', args: 'reload' } as never)) as { text: string }
+  for (let i = 0; i < 3; i++) await clock.advance(0)
+  expect(r.text).toContain('Còn 1 việc đang chạy')
+  expect(r.text).toContain('/conductor reload ngay')
+  expect(seen.reloads).toBe(0)
+  await $.command.run({ command: 'conductor', args: 'reload ngay' } as never)
+  for (let i = 0; i < 5 && !seen.reloads; i++) await clock.advance(0)
+  expect(seen.reloads).toBe(1)
+})
+
+// Không có test cho "session.start đặt running = liveJobs.size": `$` của test (Engine) không có `$.state`, nên không seed được atom `running` của plugin.
+
+test('cập nhật lần hai khi phase đã "done" và hết worker: gọi reload-plugins, /conductor update báo đúng việc đã làm', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
+  seen.failReload = true
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'update' })
+  await clock.settle()
+  expect(seen.reloads).toBe(1) // lần tự động bị từ chối, phase vẫn 'done'
+  seen.failReload = false
+  const r = (await $.command.run({ command: 'conductor', args: 'update' } as never)) as { text: string }
+  for (let i = 0; i < 5 && seen.reloads < 2; i++) await clock.advance(0)
+  expect(seen.reloads).toBe(2)
+  expect(seen.cmds.filter(c => c[0] === 'claude').length).toBe(2) // không cài lại
+  expect(r.text).toContain('đang nạp lại plugin')
+  await ui.unmount()
+})
+
+test('/conductor reload  ngay (hai dấu cách) vẫn là reload ép, bỏ qua cảnh báo worker', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0', { hangSpawn: true })
+  await startSession($)
+  await clock.settle()
+  await startHangingWorker($, seen, clock)
+  await $.command.run({ command: 'conductor', args: '  reload  ngay ' } as never)
+  for (let i = 0; i < 5 && !seen.reloads; i++) await clock.advance(0)
+  expect(seen.reloads).toBe(1)
+})
+
+test('sau reload (bản đang cài = bản mới nhất): không còn nút "↻ Reload để áp dụng" dù updatePhase còn "done"', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
+  await startSession($)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'update' })
+  await clock.settle()
+  expect(await ui.find({ key: 'reload' })).toBeDefined()
+  // Mô phỏng sau reload: plugin.json đã là 0.7.0, hỏi lại phiên bản.
+  seen.installed = '0.7.0' // stand-in fs.read đã đăng ký từ đầu, đọc biến này
+  await $.command.run({ command: 'conductor', args: 'update' } as never)
+  await clock.settle()
+  expect(await ui.find({ key: 'reload' })).toBeUndefined()
+  expect(await ui.find({ key: 'update' })).toBeUndefined()
+  expect(seen.reloads).toBe(1)
+  await ui.unmount()
+})
+
+test('/conductor reload gọi reload-plugins', async ($, on) => {
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
+  const r = (await $.command.run({ command: 'conductor', args: 'reload' } as never)) as { text: string }
+  for (let i = 0; i < 5 && !seen.reloads; i++) await clock.advance(0) // reload chạy sau khi hook trả về (clock.after 0)
+  expect(r.text).toContain('nạp lại')
+  expect(seen.reloads).toBe(1)
 })
 
 test('cập nhật lỗi: toast lỗi ngắn, nút ⬆ còn để thử lại', async ($, on) => {
@@ -1291,11 +1440,14 @@ test('cập nhật lỗi: toast lỗi ngắn, nút ⬆ còn để thử lại', 
 })
 
 test('/conductor update: có bản mới thì chạy cập nhật; không có thì báo không có bản mới', async ($, on) => {
-  const { seen } = updateSetup(on, '0.6.0', '0.7.0')
+  const { clock, seen } = updateSetup(on, '0.6.0', '0.7.0')
   on('command.run', () => ({ text: '' }))
   const r = (await $.command.run({ command: 'conductor', args: 'update' } as never)) as { text: string }
+  for (let i = 0; i < 5 && !seen.reloads; i++) await clock.advance(0) // reload chạy sau khi hook trả về (clock.after 0)
   expect(r.text).toContain('0.7.0')
+  expect(r.text).toContain('nạp lại')
   expect(seen.cmds.filter(c => c[0] === 'claude').length).toBe(2)
+  expect(seen.reloads).toBe(1)
 })
 
 test('bản trên GitHub có hậu tố (0.7.0-beta.1) chỉ lấy x.y.z; không khớp x.y.z thì không có nút', async ($, on) => {

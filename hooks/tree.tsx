@@ -273,7 +273,7 @@ const MAX_TODO_LINES = 8
 export async function renderPane(
   $: EngineInterface,
   e: RenderEvent,
-  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void; onUpdate: () => void },
+  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void; onUpdate: () => void; onReload: () => void },
 ) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const t = await read($, tree)
@@ -446,9 +446,12 @@ export async function renderPane(
           <Box flexShrink={0}>
             <Text dimColor>{'  đang cập nhật…'}</Text>
           </Box>
-        ) : phase === 'done' ? (
+        ) : phase === 'done' && isNewer(latest, cur) ? (
           <Box flexShrink={0}>
-            <Text color="success">{'  ↻ Reload để áp dụng'}</Text>
+            <Text>{'  '}</Text>
+            <Button key="reload" plain onPress={quotaOpts.onReload}>
+              <Text color="success">↻ Reload để áp dụng</Text>
+            </Button>
           </Box>
         ) : (
           isNewer(latest, cur) && (

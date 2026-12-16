@@ -320,29 +320,132 @@ async function checkUpdate($: Api): Promise<void> {
   if (latest) await update($, latestVersion, () => latest).catch(() => undefined)
 }
 
-/** Chạy hai lệnh cập nhật; hiện "đang cập nhật…" trên pane. Trả true khi cả hai thành công. Không throw. */
-async function runUpdate($: Api): Promise<boolean> {
-  if ((await read($, updatePhase)) !== '') return (await read($, updatePhase)) === 'done'
-  await update($, updatePhase, () => 'busy')
-  const latest = await read($, latestVersion)
+const RELOAD_FAIL = 'Không tự nạp lại được — Reload Window (Ctrl+Shift+P → Developer: Reload Window) hoặc mở phiên mới'
+
+/**
+ * Nạp lại plugin bằng lệnh built-in `/reload-plugins` (`$.command.run({ command: 'reload-plugins' })`, tên không có dấu `/`).
+ * Không throw. Trả true khi lệnh chạy xong, false khi bị từ chối / lỗi (toast báo). Sau lệnh này module có thể bị nạp lại giữa chừng:
+ * không làm gì quan trọng sau khi nó trả về, mọi thứ sau đều bọc try.
+ * Lệnh được xếp hàng chạy khi phiên rảnh: trong hook `command.run` của chính mình thì KHÔNG await (sẽ đợi chính lệnh đang chạy).
+ */
+async function reloadPlugins($: Api, failText: string): Promise<boolean> {
   try {
-    for (const argv of [
-      ['claude', 'plugin', 'marketplace', 'update', 'conductor'],
-      ['claude', 'plugin', 'update', 'conductor@conductor'],
-    ]) {
-      const r = await $.process.run(argv, { timeoutMs: 120_000 })
-      if (r.exitCode !== 0) {
-        const se = r.stderr.trim().replace(/\s+/g, ' ').slice(0, 120)
-        throw new Error(`${argv.slice(1, 4).join(' ')} thoát mã ${r.exitCode}${se ? `: ${se}` : ''}`)
-      }
-    }
-    await update($, updatePhase, () => 'done')
-    $.ui.toast(`Đã cập nhật lên ${latest} — Reload Window để áp dụng`)
+    await $.command.run({ command: 'reload-plugins' })
     return true
-  } catch (err) {
-    await update($, updatePhase, () => '')
-    $.ui.toast(`Cập nhật lỗi: ${String(err).replace(/^Error: /, '').slice(0, 140)}`)
+  } catch {
+    try {
+      $.ui.toast(failText)
+    } catch {
+      /* module đã bị gỡ giữa chừng */
+    }
     return false
+  }
+}
+
+const RELOAD_CONFIRM_MS = 10_000
+/** Mốc (ms) của lần bấm reload bị chặn vì còn worker chạy; bấm lại trong RELOAD_CONFIRM_MS thì reload thật. 0 = chưa có. */
+let reloadWarnAt = 0
+/** Đang chạy `runUpdate` trong module này (đặt true khi chuyển sang 'busy', false khi kết thúc). Module mới sau reload thì false. */
+let updating = false
+
+/**
+ * Nạp lại có kiểm tra worker: còn việc đang chạy (atom `running` > 0) thì reload sẽ giết chúng, nên lần bấm đầu chỉ cảnh báo
+ * (toast), lần hai trong 10 giây (hoặc `force`) mới reload. Trả số việc đang chạy nếu đã chặn (không reload), 0 nếu đã reload.
+ * `viaHook`: gọi từ trong hook `command.run` thì đặt lịch sau khi hook trả về, không await.
+ */
+async function guardedReload($: Api, failText: string, opts: { force?: boolean; viaHook?: boolean } = {}): Promise<number> {
+  const n = await read($, running)
+  if (n > 0 && !opts.force) {
+    const now = await $.clock.now()
+    if (reloadWarnAt === 0 || now - reloadWarnAt > RELOAD_CONFIRM_MS) {
+      reloadWarnAt = now
+      $.ui.toast(`Còn ${n} việc đang chạy, reload sẽ dừng chúng. Bấm lại trong 10 giây để vẫn reload.`)
+      return n
+    }
+  }
+  reloadWarnAt = 0
+  if (opts.viaHook) reloadAfterHook($, failText)
+  else await reloadPlugins($, failText)
+  return 0
+}
+
+/** Đặt lịch nạp lại SAU khi hook lệnh hiện tại trả về (`$.clock.after(0)`): trong hook không await được `$.command.run` (xếp hàng chờ chính lệnh đang chạy). */
+function reloadAfterHook($: Api, failText: string): void {
+  try {
+    $.clock.after(0, () => reloadPlugins($, failText))
+  } catch {
+    /* module đã bị gỡ giữa chừng */
+  }
+}
+
+/**
+ * Kết quả `runUpdate`: 'loi' (cập nhật lỗi), 'dang-chay' (đang có một lần cập nhật khác), 'khong' (đã cập nhật rồi, không còn bản mới để áp dụng),
+ * 'nap-lai' (đã gọi nạp lại plugin), 'cho' (còn worker chạy nên chưa nạp lại: người dùng bấm ↻ Reload khi xong).
+ */
+type UpdateResult = 'loi' | 'dang-chay' | 'khong' | 'nap-lai' | 'cho'
+
+/** Sau khi bản mới đã cài: còn worker thì chờ (toast), không thì nạp lại. Đọc `running` đúng một lần cho cả toast lẫn nhánh. */
+async function applyInstalled($: Api, latest: string, waitReload: boolean): Promise<UpdateResult> {
+  try {
+    const n = await read($, running)
+    if (n > 0) {
+      // Reload giết worker đang chạy: không tự nạp lại, để người dùng bấm ↻ Reload khi xong.
+      $.ui.toast(`Đã cập nhật lên ${latest}. Còn ${n} việc đang chạy — bấm ↻ Reload khi xong (reload sẽ dừng worker)`)
+      return 'cho'
+    }
+    $.ui.toast(`Đã cập nhật lên ${latest}, đang nạp lại plugin…`)
+    const failText = 'Chưa tự nạp lại được — bấm "↻ Reload để áp dụng" trên pane'
+    if (waitReload) await reloadPlugins($, failText)
+    else reloadAfterHook($, failText)
+    return 'nap-lai'
+  } catch (err) {
+    // Không throw ra ngoài: `void runUpdate($)` từ nút bấm không được có unhandled rejection.
+    try {
+      $.ui.toast(`Cập nhật lỗi: ${String(err).replace(/^Error: /, '').slice(0, 140)}`)
+    } catch {
+      /* module đã bị gỡ giữa chừng */
+    }
+    return 'loi'
+  }
+}
+
+/**
+ * Chạy hai lệnh cập nhật; hiện "đang cập nhật…" trên pane; xong thì tự nạp lại plugin (nếu không còn worker chạy).
+ * Đã cập nhật xong từ trước (phase 'done', chưa reload) mà vẫn còn bản mới: bỏ qua bước cài, chỉ nạp lại (hoặc chờ worker).
+ * `waitReload`: chờ nạp lại xong (đường nút bấm); đường lệnh `/conductor update` không chờ. Không throw.
+ */
+async function runUpdate($: Api, waitReload = true): Promise<UpdateResult> {
+  if (updating) return 'dang-chay'
+  updating = true
+  try {
+    const phase = await read($, updatePhase)
+    if (phase === 'busy') return 'dang-chay'
+    if (phase === 'done') {
+      const [cur, latest] = [await read($, curVersion), await read($, latestVersion)]
+      return isNewer(latest, cur) ? await applyInstalled($, latest, waitReload) : 'khong'
+    }
+    await update($, updatePhase, () => 'busy')
+    const latest = await read($, latestVersion)
+    try {
+      for (const argv of [
+        ['claude', 'plugin', 'marketplace', 'update', 'conductor'],
+        ['claude', 'plugin', 'update', 'conductor@conductor'],
+      ]) {
+        const r = await $.process.run(argv, { timeoutMs: 120_000 })
+        if (r.exitCode !== 0) {
+          const se = r.stderr.trim().replace(/\s+/g, ' ').slice(0, 120)
+          throw new Error(`${argv.slice(1, 4).join(' ')} thoát mã ${r.exitCode}${se ? `: ${se}` : ''}`)
+        }
+      }
+      await update($, updatePhase, () => 'done')
+    } catch (err) {
+      await update($, updatePhase, () => '')
+      $.ui.toast(`Cập nhật lỗi: ${String(err).replace(/^Error: /, '').slice(0, 140)}`)
+      return 'loi'
+    }
+    return await applyInstalled($, latest, waitReload)
+  } finally {
+    updating = false
   }
 }
 
@@ -364,6 +467,8 @@ async function refreshStatus($: Api, extra = '') {
 
 /** Việc (id nhật ký) và nút cây do module này đang chạy: không đánh dấu gián đoạn, nhịp 30 giây làm mới beatAt. */
 const liveJobs = new Set<string>()
+/** Việc đã được tính vào atom `running` (vào set ngay trước khi ghi atom, ra khỏi set trong `finally`); `running` luôn bằng kích thước set này. */
+const countedJobs = new Set<string>()
 const liveNodes = new Set<string>()
 /** Số việc gián đoạn của thư mục hiện tại (hiện trên dòng trạng thái). */
 let interruptedHere = 0
@@ -654,7 +759,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     if (await isWorker($)) return next(e)
-    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | clear | don | update' })
+    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | clear | don | update | reload' })
     await $.tool.register({
       name: TOOL,
       description: TOOL_DESCRIPTION,
@@ -710,6 +815,11 @@ export const register: Register = (on, options) => {
     await syncJobs($, { cwd: e.cwd, notify: true })
     await refreshStatus($)
     void refreshAccounts($, true)
+    reloadWarnAt = 0
+    // `running` có thể kẹt > 0 (đóng / reload cửa sổ khi worker chạy thì `finally` không chạy): module mới chỉ tin vào các việc thật sự đang chạy ở đây.
+    await quiet(update($, running, () => countedJobs.size))
+    // Sau reload / mở lại: bản đã áp dụng, bỏ trạng thái "đã cập nhật, chờ reload" cũ. Giữ 'busy' chỉ khi module này đang thật sự cập nhật; 'busy' còn lại là kẹt từ cửa sổ đã đóng.
+    await quiet(update($, updatePhase, p => (p === 'done' || (p === 'busy' && !updating) ? '' : p)))
     void checkUpdate($) // đã là phiên chính (worker thoát sớm ở đầu hook); mỗi phiên mở hỏi mạng một lần
     if (CFG.openPanel) void $.ui.open({ id: PANE, title: 'Conductor' }).catch(() => undefined)
     // Mỗi session.start đăng ký lại: huỷ hẹn giờ cũ trước để không chồng.
@@ -818,7 +928,8 @@ export const register: Register = (on, options) => {
       max7d: CFG.max7d,
       onResume: j => void resumeJob($, j),
       onDismiss: id => void dismissJob($, id),
-      onUpdate: () => void runUpdate($),
+      onUpdate: () => void runUpdate($).catch(() => undefined),
+      onReload: () => void guardedReload($, RELOAD_FAIL),
     }),
   )
 
@@ -963,7 +1074,6 @@ export const register: Register = (on, options) => {
     // Nhật ký: làm tiếp thì cập nhật việc cũ (`prior`), không thì tạo việc mới.
     const startedAt = await $.clock.now()
     const jobId = prior?.id ?? `j${startedAt.toString(36)}-${++stepSeq}`
-    let isCounted = false // đã tăng bộ đếm `running`
     let isJobDone = false // đã ghi trạng thái cuối của việc
     let failure = ''
     let pendingFinal: Partial<ConductorJob> | undefined // trạng thái cuối đã tính xong, chờ ghi
@@ -1010,8 +1120,9 @@ export const register: Register = (on, options) => {
       }
       await journal($, jobs => upsertJob(jobs, base()))
 
-      await update($, running, n => n + 1)
-      isCounted = true
+      // `running` luôn được ghi = countedJobs.size (không cộng / trừ dần): không lệch dù session.start chen vào giữa, hay một lần ghi trượt.
+      countedJobs.add(jobId)
+      await update($, running, () => countedJobs.size)
       await refreshStatus($)
       const w = await runWorker($, argv, prompt, `${model}@${account.number}`, {
         start: async (id, tool, label) => {
@@ -1078,6 +1189,8 @@ export const register: Register = (on, options) => {
       failure = String(error).slice(0, 300)
       throw error
     } finally {
+      // Gỡ khỏi `running` trước mọi await: nếu journal bên dưới ném lỗi thì `running` vẫn không bị kẹt.
+      if (countedJobs.delete(jobId)) await quiet(update($, running, () => countedJobs.size))
       liveNodes.delete(nodeId)
       liveJobs.delete(jobId)
       // Ném lỗi trước khi ghi trạng thái cuối (spawn, clock, store…): đóng việc là 'err' thay vì để kẹt ở 'run'.
@@ -1088,7 +1201,6 @@ export const register: Register = (on, options) => {
           patchJobs(jobs, jobId, final ?? { state: 'err', beatAt: now, endedAt: now, result: `Lỗi nội bộ của plugin: ${failure || 'không rõ'}`.slice(0, 600) }),
         )
       }
-      if (isCounted) await update($, running, n => Math.max(0, n - 1))
       await refreshStatus($)
       void refreshAccounts($, true) // quota đã đổi sau việc vừa xong; không chờ
       await update($, tick, n => n + 1) // pane đọc nhật ký từ store (không tự báo vẽ lại)
@@ -1163,7 +1275,18 @@ export const register: Register = (on, options) => {
       await checkUpdate($)
       const [cur, latest] = [await read($, curVersion), await read($, latestVersion)]
       if (!isNewer(latest, cur)) return { text: `Đang dùng bản ${cur || '?'}${latest ? `, bản mới nhất ${latest}` : ' (không kiểm được bản mới nhất)'}: không có bản mới.` }
-      return { text: (await runUpdate($)) ? `Đã cập nhật lên ${latest}. Reload Window để áp dụng.` : 'Cập nhật không thành công (xem thông báo lỗi).' }
+      const res = await runUpdate($, false).catch(() => 'loi' as const)
+      if (res === 'loi') return { text: 'Cập nhật không thành công (xem thông báo lỗi).' }
+      if (res === 'dang-chay') return { text: 'Đang cập nhật, chờ xong rồi gõ lại nếu cần.' }
+      if (res === 'khong') return { text: `Đang dùng bản ${cur || '?'}, bản mới nhất ${latest}: không còn bản mới để áp dụng.` }
+      if (res === 'cho') return { text: `Đã cập nhật lên ${latest}. Còn việc đang chạy nên chưa nạp lại: xong việc thì /conductor reload ngay (sẽ dừng worker; /conductor reload thường sẽ cảnh báo trước).` }
+      return { text: `Đã cập nhật lên ${latest}, đang nạp lại plugin…` }
+    }
+    const reloadArg = /^reload(\s+(ngay|now))?$/.exec(arg)
+    if (reloadArg) {
+      // viaHook: chạy sau khi hook trả về (lệnh xếp hàng đợi phiên rảnh, mà lệnh này đang chạy)
+      const n = await guardedReload($, RELOAD_FAIL, { force: !!reloadArg[1], viaHook: true })
+      return { text: n > 0 ? `Còn ${n} việc đang chạy, reload sẽ dừng chúng. Gõ /conductor reload ngay để vẫn reload.` : 'Đang nạp lại plugin…' }
     }
     if (arg === 'on' || arg === 'off') {
       await update($, enabled, () => arg === 'on')
