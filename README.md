@@ -12,7 +12,7 @@ Việc có thể giao cho các tài khoản Claude khác (quản lý bằng `csw
 | Ẩn Edit/Write ở phiên chính | Buộc giao việc sửa code; Bash ghi/sửa file ở phiên chính cũng bị từ chối |
 | Tool `giao_viec` | Mặc định cho mọi việc làm thật: chọn model theo mức và tài khoản cswap còn nhiều quota nhất, chạy `cswap run N -- -p …` |
 | Theo dõi worker | Chỉ ngắt khi im lặng quá lâu (treo) hoặc vượt trần; bị ngắt thì trả `session_id` + file đã đổi để làm tiếp (`tiep_phien`) |
-| Nhắc review | Hết lượt mà còn code chưa review (`giao_viec` `loai='review'`, hoặc `conductor:reviewer` khi không giao được) thì tự gửi lượt nhắc (tối đa 2 lần) |
+| Nhắc review | Hết lượt mà còn code chưa review (`giao_viec` `loai='review'`, hoặc `conductor:reviewer` khi không giao được) thì tự gửi lượt nhắc (tối đa 2 lần). Chỉ sửa tài liệu (`.md` `.mdx` `.txt` `.rst` `.adoc`, README/CHANGELOG/LICENSE/NOTICE) thì không cần review |
 | Pane cây điều phối | Cây ngang trái → phải: phiên điều phối → worker CLI / subagent → subagent con; mỗi thẻ có model, tài khoản, trạng thái, thời gian, chi phí ước tính và các bước (thu gọn / mở được) |
 | Mở lại / reload | Cây giữ theo hội thoại, nhật ký việc đã giao trong `$.store`, nút ▶ làm tiếp, tool `viec_da_giao` (xem mục "Mở lại / reload") |
 | Lệnh `/conductor panel \| status \| on \| off \| clear \| don \| update \| reload` | Mở pane, xem quota, bật/tắt, xoá cây, dọn việc xong, cập nhật (tự nạp lại), nạp lại plugin |

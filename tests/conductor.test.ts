@@ -24,7 +24,7 @@ const ACCOUNTS = (a3: { h5: number; d7: number }, a2 = { h5: 34, d7: 11 }) =>
   })
 
 /** Giả lập cswap: `list --json` trả danh sách; `spawn` ghi lại argv và phát các dòng cho trước. */
-function fakeCswap(on: On, list: string, lines: string[] | 'hang') {
+function fakeCswap(on: On, list: string, lines: string[] | 'hang', git: { stdout: string; exitCode: number } = { stdout: ' M src/a.ts\n', exitCode: 0 }) {
   const spawned: string[][] = []
   const spawnedEnv: Record<string, string>[] = []
   lastEnv = spawnedEnv
@@ -34,7 +34,7 @@ function fakeCswap(on: On, list: string, lines: string[] | 'hang') {
   on('ui.status', () => ({ value: undefined }))
   on('process.run', async (_$, e) => {
     if (e.argv[0] === 'cswap') return { value: { exitCode: 0, stdout: list, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    return { value: { exitCode: 0, stdout: ' M src/a.ts\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: git.exitCode, stdout: git.stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('process.spawn', async function* (_$, e) {
     spawned.push([...e.argv])
@@ -1135,6 +1135,82 @@ test('review thành công xoá "chưa review" (cho kết thúc, không nhắc); 
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain("loai='review'")
   await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
+})
+
+test('chỉ sửa tài liệu thì không chặn / không nhắc; sửa code thì có', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  const stop = async () => (await $.classic.Stop({ stop_hook_active: false })).block
+  const edit = (tool: string, path: string, key = 'file_path') => $.tool.call({ tool, [key]: path, agentId: 'a1' } as never)
+
+  await edit('Write', 'docs/README.md')
+  await edit('Edit', 'C:\\repo\\CHANGELOG')
+  await edit('Write', 'notes/Guide.TXT')
+  await edit('NotebookEdit', 'n/readme.mdx', 'notebook_path')
+  expect(await stop()).toBeUndefined()
+
+  await edit('Write', 'config.json')
+  expect(await stop()).toContain('chưa review')
+})
+
+test('Write vào .ts từ subagent thì chặn kết thúc', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  await $.tool.call({ tool: 'Write', file_path: 'src/a.ts', content: 'x', agentId: 'a1' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
+})
+
+async function workerEdits($: Parameters<Parameters<typeof test>[1]>[0], on: On, git: { stdout: string; exitCode: number }) {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('xong')], git)
+  await $.tool.run({ tool: TOOL, viec: 'sửa', muc: 'nhe', cho_sua: true } as never)
+  return (await $.classic.Stop({ stop_hook_active: false })).block
+}
+
+test('giao_viec cho_sua: worker chỉ đổi tài liệu (docs/x.md, CHANGELOG) → không dirty', async ($, on) => {
+  expect(await workerEdits($, on, { stdout: ' M docs/x.md\n?? CHANGELOG\n', exitCode: 0 })).toBeUndefined()
+})
+
+test('giao_viec cho_sua: docs/a.md → không dirty', async ($, on) => {
+  expect(await workerEdits($, on, { stdout: ' M docs/a.md\n', exitCode: 0 })).toBeUndefined()
+})
+
+test('giao_viec cho_sua: agents/coder.md → dirty', async ($, on) => {
+  expect(await workerEdits($, on, { stdout: ' M agents/coder.md\n', exitCode: 0 })).toContain('chưa review')
+})
+
+test('giao_viec cho_sua: skills/x/SKILL.md → dirty', async ($, on) => {
+  expect(await workerEdits($, on, { stdout: ' M Skills/x/SKILL.md\n', exitCode: 0 })).toContain('chưa review')
+})
+
+test('giao_viec cho_sua: requirements.txt → dirty', async ($, on) => {
+  expect(await workerEdits($, on, { stdout: ' M requirements.txt\n', exitCode: 0 })).toContain('chưa review')
+})
+
+test('giao_viec cho_sua: git sạch (worker có thể đã commit / stash) → dirty', async ($, on) => {
+  expect(await workerEdits($, on, { stdout: '', exitCode: 0 })).toContain('chưa review')
+})
+
+test('subagent Write vào agents/coder.md → chặn; docs/a.md → không', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  await $.tool.call({ tool: 'Write', file_path: 'docs/a.md', content: 'x', agentId: 'a1' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
+  await $.tool.call({ tool: 'Write', file_path: 'C:\\r\\Agents\\coder.md', content: 'x', agentId: 'a1' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
+})
+
+test('giao_viec cho_sua: worker đổi cả src/a.ts → dirty', async ($, on) => {
+  expect(await workerEdits($, on, { stdout: ' M docs/x.md\n M src/a.ts\n', exitCode: 0 })).toContain('chưa review')
+})
+
+test('giao_viec cho_sua: git status lỗi → vẫn dirty (mặc định an toàn)', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('xong')], { stdout: '', exitCode: 128 })
+  await $.tool.run({ tool: TOOL, viec: 'sửa', muc: 'nhe', cho_sua: true } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
 })
 
 test('review không giao được (mọi tài khoản quá ngưỡng): vẫn chưa review, kết quả dặn hỏi người dùng', async ($, on) => {

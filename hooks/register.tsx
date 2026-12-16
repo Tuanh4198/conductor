@@ -718,6 +718,7 @@ async function runWorker($: Api, argv: string[], input: string, label: string, s
 async function gitLines($: Api): Promise<string[] | undefined> {
   try {
     const r = await $.process.run(['git', 'status', '--porcelain'], { timeoutMs: 10_000 })
+    if (r.exitCode !== 0) return undefined // không phải repo git / git lỗi
     return r.stdout.split(/\r?\n/).filter(Boolean)
   } catch {
     return undefined
@@ -730,6 +731,30 @@ function changedFiles(lines: string[] | undefined): string {
   if (!lines.length) return '(không có file nào đổi)'
   return lines.slice(0, 40).join('\n') + (lines.length > 40 ? `\n… và ${lines.length - 40} file khác` : '')
 }
+
+const DOC_EXT = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc'])
+const DOC_NAMES = new Set(['readme', 'changelog', 'license', 'notice'])
+const BEHAVIOR_DIRS = new Set(['agents', 'commands', 'skills', 'hooks'])
+/** File chỉ là tài liệu (không cần review): đuôi .md/.mdx/.txt/.rst/.adoc, hoặc README/CHANGELOG/LICENSE/NOTICE không đuôi. Còn lại là code. */
+function isDocFile(path: string): boolean {
+  const parts = path.replace(/\\/g, '/').toLowerCase().split('/')
+  const base = parts.pop() ?? ''
+  if (!base) return false // thư mục (untracked "dir/"): không rõ → coi là code
+  // File nằm trong thư mục agents/commands/skills/hooks (hoặc requirements.txt) đổi hành vi → là code dù đuôi .md/.txt.
+  if (base === 'requirements.txt' || parts.some(s => BEHAVIOR_DIRS.has(s))) return false
+  const dot = base.lastIndexOf('.')
+  return dot === -1 ? DOC_NAMES.has(base) : DOC_EXT.has(base.slice(dot))
+}
+
+/** Đường dẫn từ một dòng porcelain: bỏ 2 ký tự trạng thái, lấy tên mới của đổi tên (`a -> b`), bỏ dấu nháy. */
+function porcelainPath(line: string): string {
+  const p = line.slice(3).trim()
+  const to = p.includes(' -> ') ? (p.split(' -> ').pop() ?? p) : p
+  return to.replace(/^"(.*)"$/, '$1')
+}
+
+/** Danh sách file đổi có ít nhất một file code không? Không đọc được (undefined) hoặc rỗng (worker có thể đã commit / stash) → true (mặc định an toàn). */
+const hasCodeChange = (lines: string[] | undefined): boolean => !lines?.length || lines.some(l => !isDocFile(porcelainPath(l)))
 
 /** Đường dẫn file đã đổi cho nhật ký (≤ 20): bỏ hai ký tự trạng thái đầu dòng porcelain. */
 const changedPaths = (lines: string[] | undefined): string[] => (lines ?? []).slice(0, 20).map(l => l.slice(3).trim())
@@ -910,9 +935,14 @@ export const register: Register = (on, options) => {
       const failed = res.deny !== undefined || !!res.isError
       await quiet(endStep($, nodeId, stepId, failed ? 'err' : 'ok'))
       if (!failed && EDIT_TOOLS.has(e.tool)) {
-        nudges = 0
-        await update($, dirty, () => true)
-        await refreshStatus($)
+        const inp = e as unknown as { file_path?: unknown; notebook_path?: unknown }
+        const path = typeof inp.file_path === 'string' ? inp.file_path : typeof inp.notebook_path === 'string' ? inp.notebook_path : ''
+        // Chỉ sửa tài liệu thì không cần review; không rõ đường dẫn → coi là code.
+        if (!path || !isDocFile(path)) {
+          nudges = 0
+          await update($, dirty, () => true)
+          await refreshStatus($)
+        }
       }
       return res
     } catch (err) {
@@ -1159,7 +1189,7 @@ export const register: Register = (on, options) => {
       if (w.cost !== undefined) fin.cost = w.cost
       pendingFinal = fin
       isJobDone = await journal($, jobs => patchJobs(jobs, jobId, fin)) // chỉ true khi thật sự đã ghi; false thì `finally` ghi lại một lần
-      if (canEdit) await update($, dirty, () => true)
+      if (canEdit && hasCodeChange(gitStatus)) await update($, dirty, () => true)
       else if (loai === 'review' && w.how === 'xong') await markReviewed($) // review thành công: hết "chưa review"
       const state = {
         xong: 'xong',
