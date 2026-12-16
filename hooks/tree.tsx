@@ -169,7 +169,7 @@ export async function addNode(
   const now = await $.clock.now()
   await update($, tree, t => {
     const parent = t[n.parent] ? n.parent : 'main'
-    // Tiêu đề một dòng (mô tả subagent có thể nhiều dòng): cardHeight tính 1 dòng cho tên việc.
+    // Tiêu đề một dòng (mô tả subagent có thể nhiều dòng): thẻ gọn, tên việc một dòng.
     const node: ConductorNode = { ...n, title: n.title.replace(/\s+/g, ' ').trim(), parent, state: 'run', startedAt: now, steps: [], stepCount: 0 }
     return prune({ ...t, [n.id]: node })
   }, { lasts: 'transcript' })
@@ -238,26 +238,51 @@ function fmtReset(iso: string | undefined, now: number): string {
 
 const left = (pct: number | undefined) => (pct == null ? '?' : String(Math.max(0, Math.round(100 - pct))))
 
-/** Chiều rộng cột nối giữa thẻ cha và thẻ con (ký tự). */
-const CONN_W = 6
-const BLANK = ' '.repeat(CONN_W)
-const BAR = '  │   '
+/**
+ * Cột nối trước một thẻ con: `head` ở dòng đầu (rẽ vào thẻ), `body` lặp xuống dưới (đường dọc đi tiếp tới thẻ kế), rỗng = không kẻ tiếp.
+ * `v-*`: con trực tiếp của Điều phối, xếp dọc dưới thẻ Điều phối. `h-*`: cháu trở xuống, xếp ngang bên phải thẻ cha.
+ */
+type RailKind = 'v-mid' | 'v-last' | 'h-only' | 'h-first' | 'h-mid' | 'h-last'
+const RAIL: Record<RailKind, { head: string; body: string }> = {
+  'v-mid': { head: '├─▶', body: '│  ' },
+  'v-last': { head: '└─▶', body: '' },
+  'h-only': { head: '───▶', body: '' },
+  'h-first': { head: '─┬─▶', body: ' │  ' },
+  'h-mid': { head: ' ├─▶', body: ' │  ' },
+  'h-last': { head: ' └─▶', body: '' },
+}
+
+/** Khoá `$.store` giữ lựa chọn ẩn email (bền qua các phiên; mặc định hiện). */
+export const HIDE_EMAIL_KEY = 'hideEmail'
+
+export async function readHideEmail($: EngineInterface): Promise<boolean> {
+  try {
+    return (await $.store.get(HIDE_EMAIL_KEY)) === true
+  } catch {
+    return false /* store không đọc được: hiện email như mặc định */
+  }
+}
 
 /**
- * Các dòng của cột nối trước một thẻ con, cao đúng `h` dòng (chiều cao cây con của nó) để đường dọc liền mạch giữa các thẻ con.
- * Dòng 1 là dòng tiêu đề của thẻ (dòng 0 là viền trên) nên nhánh `▶` nằm ở đó.
- * Types của Box không có viền từng cạnh (chỉ `borderStyle` vẽ cả bốn), nên vẽ bằng các dòng chữ cùng chiều cao.
+ * Bấm 👁: đảo ẩn / hiện email. Ghi có điều kiện theo version như `cyclePrio` (hai cú bấm nhanh hay hai phiên chung store không đè mất nhau):
+ * ghi trượt thì đọc lại và đảo lại từ giá trị mới, tối đa 5 lần. Xong tăng `tick` để pane vẽ lại ngay (store không tự báo vẽ lại).
  */
-export function connectorLines(pos: 'only' | 'first' | 'mid' | 'last', h: number): string[] {
-  const rows = Math.max(2, h)
-  const out: string[] = []
-  for (let r = 0; r < rows; r++) {
-    if (r === 1) out.push(pos === 'only' ? '────▶ ' : pos === 'first' ? '──┬─▶ ' : pos === 'mid' ? '  ├─▶ ' : '  └─▶ ')
-    else if (pos === 'only' || (pos === 'first' && r === 0)) out.push(BLANK)
-    else if (pos === 'last' && r > 1) out.push(BLANK)
-    else out.push(BAR)
+export async function toggleHideEmail($: EngineInterface): Promise<void> {
+  try {
+    for (let i = 0; i < 5; i++) {
+      const held = await $.store.get(HIDE_EMAIL_KEY, { isVersioned: true })
+      const next = held?.value !== true
+      if (typeof held?.version !== 'number') {
+        await $.store.set(HIDE_EMAIL_KEY, next) // không có version: ghi thường
+        break
+      }
+      const res = await $.store.set(HIDE_EMAIL_KEY, next, { ifVersion: held.version })
+      if (!res || res.isSet !== false) break // ghi trượt (isSet false) mới đọc lại thử tiếp
+    }
+  } catch {
+    /* store lỗi: giữ nguyên lựa chọn cũ */
   }
-  return out
+  await update($, tick, c => c + 1)
 }
 
 const ICON: Record<string, string> = { run: '●', ok: '✓', err: '✗', hang: '⚠' }
@@ -269,6 +294,9 @@ const HISTORY_OPEN = '~history'
 const MAX_HISTORY = 5
 /** Số dòng việc (đang làm + chờ) tối đa hiện trong khối VIỆC CHỜ. */
 const MAX_TODO_LINES = 8
+/** Cột tên và cột huy hiệu "đang đăng nhập" của bảng tài khoản (ô chữ). */
+const ACC_NAME_W = 26
+const ACC_BADGE_W = 16
 
 export async function renderPane(
   $: EngineInterface,
@@ -286,6 +314,7 @@ export async function renderPane(
   const qErr = await read($, quotaErr)
   const busy = await read($, quotaBusy)
   const prio = await readPrio($)
+  const hideEmail = await readHideEmail($)
   await read($, tick) // đăng ký vẽ lại theo nhịp (việc đang chạy, mỗi phút để "X' trước" tăng)
   const now = await $.clock.now()
   // Việc trước đó của thư mục hiện tại (nhật ký ở $.store, không tự báo vẽ lại: ghi xong thì tăng `tick`).
@@ -309,10 +338,12 @@ export async function renderPane(
   const pendingCount = todoActive.length + todoWaiting.length + questionList.length + broken.length
   const showPending = todoList.length > 0 || questionList.length > 0 || broken.length > 0
 
+  // Mới nhất lên đầu ở mọi tầng; cùng thời điểm bắt đầu thì nút thêm sau (đứng sau trong cây) lên trước.
+  const order = new Map(Object.keys(t).map((id, i) => [id, i]))
   const children = (id: string) =>
     Object.values(t)
       .filter(n => n.parent === id && n.id !== id)
-      .sort((a, b) => a.startedAt - b.startedAt)
+      .sort((a, b) => b.startedAt - a.startedAt || (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0))
 
   const toggle = (id: string) => update($, expanded, c => (c.includes(id) ? c.filter(x => x !== id) : [...c, id]), { lasts: 'transcript' })
   // Mở hết các thẻ; khối "việc gần đây" đang mở thì giữ nguyên.
@@ -323,15 +354,21 @@ export async function renderPane(
 
   /** Email của tài khoản worker CLI, nếu có trong dữ liệu quota. */
   const cliEmail = (n: ConductorNode) => (n.kind === 'cli' && n.account !== undefined ? accs.find(a => a.number === n.account)?.email : undefined)
+  /** Tên hiện của một tài khoản cswap: email, hoặc TK{n} khi không có email / đang ẩn email. */
+  const accName = (num: number, email?: string) => (hideEmail || !email ? `TK${num}` : email)
 
   // Phiên điều phối: model đọc sống từ phiên (như /model; không có thì dùng model đã ghi trong nút), tài khoản = tài khoản cswap đang đăng nhập.
   const mainModel = await $.session.model().catch(() => '')
   const activeAcc = accs.find(a => a.active)
   const mainAccount = activeAcc ? activeAcc.email ?? `TK${activeAcc.number}` : ''
-  /** Dòng mờ dưới tiêu đề thẻ: email tài khoản worker (thẻ CLI) hoặc tài khoản điều phối (thẻ main). */
-  const subLine = (n: ConductorNode) => (n.kind === 'main' ? (mainAccount ? `${mainAccount} · tài khoản điều phối` : undefined) : cliEmail(n))
+  /** Dòng mờ dưới tiêu đề thẻ: email tài khoản worker (thẻ CLI) hoặc tài khoản điều phối (thẻ main); ẩn email thì TK{n} / "tài khoản app Claude". */
+  const subLine = (n: ConductorNode) => {
+    if (n.kind === 'main') return mainAccount ? (hideEmail ? 'tài khoản app Claude' : `${mainAccount} · tài khoản điều phối`) : undefined
+    const email = cliEmail(n)
+    return email && n.account !== undefined ? accName(n.account, email) : undefined
+  }
 
-  const card = (n: ConductorNode) => {
+  const card = (n: ConductorNode, depth: number) => {
     const open = opened.has(n.id)
     // Có email (hiện ở dòng mờ bên dưới) thì bỏ "@TK{n}" khỏi tiêu đề; không có email thì giữ.
     const tk = n.account !== undefined && !cliEmail(n) ? `@TK${n.account}` : ''
@@ -341,7 +378,7 @@ export async function renderPane(
         : `${n.kind === 'cli' ? `CLI${n.loai && n.loai !== 'lam' ? ` ${KIND_LABEL[n.loai]}` : ''}` : (n.agentType ?? 'subagent')} · ${n.model || '?'}${tk}`
     const meta = `${open ? '▾' : '▸'} ${n.stepCount} bước · ${fmtDuration((n.endedAt ?? now) - n.startedAt)}${n.cost !== undefined ? ` · ~${n.cost.toFixed(2)} USD` : ''}`
     return (
-      <Box key={`card-${n.id}`} flexDirection="column" borderStyle="round" borderColor={COLOR[n.state]} paddingX={1} width={38} flexShrink={0}>
+      <Box key={`card-${n.id}`} flexDirection="column" borderStyle="round" borderColor={COLOR[n.state]} paddingX={1} width={depth >= 2 ? 30 : 36} flexShrink={0}>
         <Text bold color={COLOR[n.state]} wrap="truncate-end">
           {ICON[n.state]} {who}
         </Text>
@@ -366,44 +403,70 @@ export async function renderPane(
     )
   }
 
-  /** Số dòng của thẻ (khớp `card`: viền 2 + tiêu đề + [tên việc] + [email] + dòng bước/thời gian + các bước + [… bước trước] + [xem transcript]). */
-  const cardHeight = (n: ConductorNode) => {
-    const open = opened.has(n.id)
-    return (
-      2 + 1 + (n.kind !== 'main' ? 1 : 0) + (subLine(n) ? 1 : 0) + 1 +
-      (open ? Math.min(n.steps.length, SHOWN_STEPS) + (n.stepCount > SHOWN_STEPS ? 1 : 0) : 0) +
-      (n.kind === 'subagent' ? 1 : 0)
-    )
-  }
-  /** Chiều cao của cả cây con: lớn hơn của thẻ và cột các thẻ con xếp dọc. */
-  const subtreeHeight = (n: ConductorNode, depth: number): number => {
+  /** Ước lượng THỪA số dòng của thẻ / cây con: chỉ để biết vẽ sẵn bao nhiêu dòng `│` — phần thừa bị cột nối cắt đi, nên không cần khớp. */
+  const cardRows = (n: ConductorNode) => 6 + (opened.has(n.id) ? SHOWN_STEPS + 1 : 0)
+  const treeRows = (n: ConductorNode, depth: number): number => {
     const kids = depth >= MAX_DEPTH ? [] : children(n.id)
-    return Math.max(cardHeight(n), kids.reduce((s, c) => s + subtreeHeight(c, depth + 1), 0))
+    return Math.max(cardRows(n), kids.reduce((s, c) => s + treeRows(c, depth + 1), 0))
   }
 
+  /**
+   * Cột nối trước một thẻ con. Không đếm dòng: hàng chứa nó (`alignItems="stretch"`) kéo cột cao đúng bằng hàng thật (thẻ + cây con),
+   * các dòng `│` nằm ở lớp `absolute` (không góp vào chiều cao) và `overflow="hidden"` cắt phần thừa. Nên trên mọi surface,
+   * dòng chữ cao bao nhiêu thì đường dọc vẫn liền tới đúng đáy hàng, không lệch.
+   */
+  const rail = (id: string, kind: RailKind, rows: number) => {
+    const g = RAIL[kind]
+    return (
+      <Box key={`rail-${id}`} mono width={g.head.length} flexShrink={0} position="relative" overflow="hidden">
+        <Box position="absolute" top={0} left={0} flexDirection="column">
+          <Text key={`rail-${id}-head`} color="subtle">
+            {g.head}
+          </Text>
+          {g.body
+            ? Array.from({ length: rows }, (_, r) => (
+                <Text key={`rail-${id}-${r}`} color="subtle">
+                  {g.body}
+                </Text>
+              ))
+            : null}
+        </Box>
+      </Box>
+    )
+  }
+
+  /** Một hàng: cột nối + nhánh của thẻ con; cột kéo giãn theo chiều cao hàng. */
+  const edge = (c: ConductorNode, kind: RailKind, depth: number): ReturnType<typeof card> => (
+    <Box key={`edge-${c.id}`} flexDirection="row" alignItems="stretch" flexShrink={0}>
+      {rail(c.id, kind, treeRows(c, depth) * 2 + 4)}
+      {branch(c, depth)}
+    </Box>
+  )
+
+  /** Nhánh ngang (tầng cháu trở xuống): thẻ, bên phải là cột các thẻ con. */
   const branch = (n: ConductorNode, depth: number): ReturnType<typeof card> => {
     const kids = depth >= MAX_DEPTH ? [] : children(n.id)
     return (
       <Box key={`branch-${n.id}`} flexDirection="row" alignItems="flex-start" flexShrink={0}>
-        {card(n)}
+        {card(n, depth)}
         {kids.length > 0 && (
           <Box key={`kids-${n.id}`} flexDirection="column" flexShrink={0}>
-            {kids.map((c, i) => {
-              const pos = kids.length === 1 ? 'only' : i === 0 ? 'first' : i === kids.length - 1 ? 'last' : 'mid'
-              return (
-                <Box key={`edge-${c.id}`} flexDirection="row" alignItems="flex-start" flexShrink={0}>
-                  {/* Cột nối cao đúng bằng cây con: đường dọc liền từ thẻ con đầu đến thẻ con cuối, mỗi thẻ rẽ ra bằng ▶. */}
-                  <Box flexDirection="column" flexShrink={0}>
-                    {connectorLines(pos, subtreeHeight(c, depth + 1)).map((line, r) => (
-                      <Text key={`conn-${c.id}-${r}`} color="subtle">
-                        {line}
-                      </Text>
-                    ))}
-                  </Box>
-                  {branch(c, depth + 1)}
-                </Box>
-              )
-            })}
+            {kids.map((c, i) => edge(c, kids.length === 1 ? 'h-only' : i === 0 ? 'h-first' : i === kids.length - 1 ? 'h-last' : 'h-mid', depth + 1))}
+          </Box>
+        )}
+      </Box>
+    )
+  }
+
+  /** Gốc: thẻ Điều phối, các việc con trực tiếp xếp DỌC ngay bên dưới (thụt 2), mỗi việc con mang nhánh ngang của nó. */
+  const rootTree = (m: ConductorNode) => {
+    const kids = children(m.id)
+    return (
+      <Box key="root" flexDirection="column" flexShrink={0}>
+        {card(m, 0)}
+        {kids.length > 0 && (
+          <Box key="root-kids" flexDirection="column" marginLeft={2} flexShrink={0}>
+            {kids.map((c, i) => edge(c, i === kids.length - 1 ? 'v-last' : 'v-mid', 1))}
           </Box>
         )}
       </Box>
@@ -415,56 +478,41 @@ export async function renderPane(
   const runningCount = counts.filter(n => n.state === 'run').length
   return (
     <Box flexDirection="column">
-      <Box flexDirection="row" flexWrap="wrap" flexShrink={0}>
-        <Text bold>
-          CONDUCTOR <Text dimColor>· {runningCount} đang chạy · {counts.length} việc</Text>
-        </Text>
-        {cur ? (
-          <Box flexShrink={0}>
-            <Text dimColor>{` · bản ${cur}`}</Text>
-          </Box>
-        ) : null}
-        <Box flexShrink={0}>
-          <Text>{'  '}</Text>
+      {/* Header: dòng 1 tên + số liệu gọn; dòng 2 hàng nút nhỏ cách đều, tự xuống dòng khi pane hẹp. */}
+      <Box key="header" flexDirection="column" flexShrink={0}>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1} flexShrink={0}>
+          <Text bold>CONDUCTOR</Text>
+          <Text dimColor>{`${runningCount} chạy · ${counts.length} việc${cur ? ` · v${cur}` : ''}`}</Text>
         </Box>
-        <Button key="expand-all" plain onPress={() => void expandAll()}>
-          <Text dimColor>▾ Mở hết</Text>
-        </Button>
-        <Box flexShrink={0}>
-          <Text>{'  '}</Text>
-        </Box>
-        <Button key="collapse-all" plain onPress={() => void collapseAll()}>
-          <Text dimColor>▸ Thu hết</Text>
-        </Button>
-        <Box flexShrink={0}>
-          <Text>{'  '}</Text>
-        </Box>
-        <Button key="clear-done" plain onPress={() => void clearDone($)}>
-          <Text dimColor>🧹 Dọn việc xong</Text>
-        </Button>
-        {phase === 'busy' ? (
-          <Box flexShrink={0}>
-            <Text dimColor>{'  đang cập nhật…'}</Text>
-          </Box>
-        ) : phase === 'done' && isNewer(latest, cur) ? (
-          <Box flexShrink={0}>
-            <Text>{'  '}</Text>
+        <Box key="toolbar" flexDirection="row" flexWrap="wrap" columnGap={2} flexShrink={0}>
+          <Button key="expand-all" plain onPress={() => void expandAll()}>
+            <Text dimColor>▾ Mở hết</Text>
+          </Button>
+          <Button key="collapse-all" plain onPress={() => void collapseAll()}>
+            <Text dimColor>▸ Thu hết</Text>
+          </Button>
+          <Button key="clear-done" plain onPress={() => void clearDone($)}>
+            <Text dimColor>🧹 Dọn</Text>
+          </Button>
+          <Button key="toggle-email" plain onPress={() => void toggleHideEmail($)}>
+            <Text dimColor>{hideEmail ? '👁 Hiện mail' : '👁 Ẩn mail'}</Text>
+          </Button>
+          {phase === 'busy' ? (
+            <Text dimColor>⏳ đang cập nhật…</Text>
+          ) : phase === 'done' && isNewer(latest, cur) ? (
             <Button key="reload" plain onPress={quotaOpts.onReload}>
               <Text color="success">↻ Reload để áp dụng</Text>
             </Button>
-          </Box>
-        ) : (
-          isNewer(latest, cur) && (
-            <Box flexShrink={0}>
-              <Text>{'  '}</Text>
+          ) : (
+            isNewer(latest, cur) && (
               <Button key="update" plain onPress={quotaOpts.onUpdate}>
-                <Text color="claude">{`⬆ Cập nhật bản ${latest}`}</Text>
+                <Text color="claude">{`⟳ Cập nhật ${latest}`}</Text>
               </Button>
-            </Box>
-          )
-        )}
+            )
+          )}
+        </Box>
       </Box>
-      <Box flexDirection="row" flexShrink={0}>
+      <Box flexDirection="row" flexShrink={0} marginTop={1}>
         <Text dimColor wrap="truncate-end">
           {`TÀI KHOẢN · ${busy ? 'đang đọc…' : at > 0 ? `cập nhật ${Math.max(0, Math.floor((now - at) / 60_000))}' trước` : 'chưa đọc'} `}
         </Text>
@@ -472,48 +520,45 @@ export async function renderPane(
           <Text color="suggestion">↻</Text>
         </Button>
       </Box>
-      {accs.map(a => {
-        // Khớp pickAccount: thiếu usage hoặc thiếu pct coi như đã dùng 100%.
-        const over = !a.hasUsage || (a.h5 ?? 100) >= quotaOpts.max5h || (a.d7 ?? 100) >= quotaOpts.max7d
-        const level = prio[a.number] ?? 'thuong'
-        const body =
-          a.status === 'ok'
-            ? `5h còn ${left(a.h5)}% · 7d còn ${left(a.d7)}%${a.h5Reset ? `  ↻${fmtReset(a.h5Reset, now)}` : ''}`
-            : a.status === 'relogin_required'
-              ? 'cần đăng nhập lại'
-              : a.status
-        const color = a.status !== 'ok' ? 'error' : over ? 'warning' : undefined
-        // Dòng 1: email (không có thì TK{n}; đậm nếu đang đăng nhập) + nút mức ưu tiên; dòng 2: quota, thụt vào.
-        return (
-          <Box key={`acc-${a.number}`} flexDirection="column" flexShrink={0}>
-            <Box flexDirection="row" flexShrink={0}>
-              <Box flexShrink={1}>
-                <Text bold={a.active} wrap="truncate-end">
-                  {a.email ?? `TK${a.number}`}
-                </Text>
-              </Box>
-              {a.active && (
-                <Box flexShrink={0}>
-                  <Text dimColor>{' · đang đăng nhập'}</Text>
+      {/* Bảng tài khoản trên ô chữ đều (mono): cột tên / huy hiệu / mức ưu tiên và số % thẳng hàng giữa các tài khoản. */}
+      <Box key="accounts" mono flexDirection="column" flexShrink={0}>
+        {accs.map(a => {
+          // Khớp pickAccount: thiếu usage hoặc thiếu pct coi như đã dùng 100%.
+          const over = !a.hasUsage || (a.h5 ?? 100) >= quotaOpts.max5h || (a.d7 ?? 100) >= quotaOpts.max7d
+          const level = prio[a.number] ?? 'thuong'
+          const pct = (v: number | undefined) => `${left(v).padStart(3)}%`
+          const body =
+            a.status === 'ok'
+              ? `5h còn ${pct(a.h5)} · 7d còn ${pct(a.d7)}${a.h5Reset ? `  ↻${fmtReset(a.h5Reset, now)}` : ''}`
+              : a.status === 'relogin_required'
+                ? 'cần đăng nhập lại'
+                : a.status
+          const color = a.status !== 'ok' ? 'error' : over ? 'warning' : undefined
+          // Dòng 1: tên (email / TK{n}; đậm nếu đang đăng nhập) | huy hiệu | nút mức ưu tiên; dòng 2: quota, thụt 2.
+          return (
+            <Box key={`acc-${a.number}`} flexDirection="column" flexShrink={0}>
+              <Box flexDirection="row" flexShrink={0}>
+                <Box width={ACC_NAME_W} flexShrink={1}>
+                  <Text bold={a.active} wrap="truncate-end">
+                    {accName(a.number, a.email)}
+                  </Text>
                 </Box>
-              )}
-              <Box flexShrink={0}>
-                <Text>{'  '}</Text>
-              </Box>
-              <Box flexShrink={0}>
+                <Box width={ACC_BADGE_W} flexShrink={0}>
+                  {a.active && <Text dimColor>đang đăng nhập</Text>}
+                </Box>
                 <Button key={`prio-${a.number}`} plain onPress={() => void cyclePrio($, a.number).catch(() => undefined)}>
                   <Text color={level === 'uu-tien' ? 'claude' : undefined} dimColor={level === 'khong-dung'}>
                     {PRIO_LABEL[level]}
                   </Text>
                 </Button>
               </Box>
+              <Text color={color} wrap="truncate-end">
+                {`  ${body}`}
+              </Text>
             </Box>
-            <Text color={color} wrap="truncate-end">
-              {`  ${body}`}
-            </Text>
-          </Box>
-        )
-      })}
+          )
+        })}
+      </Box>
       {qErr && <Text dimColor wrap="truncate-end">{`Lỗi đọc quota: ${qErr}`}</Text>}
       {(broken.length > 0 || history.length > 0) && (
         <Box flexDirection="column" flexShrink={0} marginTop={1}>
@@ -522,7 +567,7 @@ export async function renderPane(
             <Box key={`broken-${j.id}`} flexDirection="column" flexShrink={0}>
               <Text color="warning" wrap="truncate-end">{`⚠ ${j.title}`}</Text>
               <Text dimColor wrap="truncate-end">
-                {`  ${j.model} · ${j.email ?? accs.find(a => a.number === j.account)?.email ?? `TK${j.account}`} · ${j.stepCount} bước · ${fmtAgo(now - jobEnd(j))}`}
+                {`  ${j.model} · ${accName(j.account, j.email ?? accs.find(a => a.number === j.account)?.email)} · ${j.stepCount} bước · ${fmtAgo(now - jobEnd(j))}`}
               </Text>
               <Box flexDirection="row" flexShrink={0}>
                 <Box flexShrink={0}>
@@ -587,7 +632,7 @@ export async function renderPane(
       )}
       {main ? (
         <Box overflowX="scroll" flexDirection="column">
-          {branch(main, 0)}
+          {rootTree(main)}
         </Box>
       ) : (
         <Text dimColor>Chưa có việc nào được giao.</Text>

@@ -396,10 +396,10 @@ test('pane: danh sách tài khoản với % còn lại, giờ đặt lại; cầ
   expect((await ui.find({ type: 'Text', text: /^a@example\.com$/ }))?.props.bold).toBe(true)
   expect((await ui.find({ type: 'Text', text: /đang đăng nhập/ }))?.props.dimColor).toBe(true)
   expect(await ui.find({ type: 'Text', text: /TK2/ })).toBeUndefined() // có email thì không hiện TK2
-  expect((await ui.find({ type: 'Text', text: /^\s+5h còn 66% · 7d còn 89%$/ }))?.props.color).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^\s+5h còn\s+66% · 7d còn\s+89%$/ }))?.props.color).toBeUndefined()
   // TK3 không có email: dòng 1 là "TK3". 5h dùng 90% ≥ ngưỡng 85% → vàng; đặt lại 20:00Z = 03:00 giờ VN, trong vòng 24 giờ nên chỉ có HH:mm.
   expect(await ui.find({ type: 'Text', text: /^TK3$/ })).toBeDefined()
-  const tk3 = await ui.find({ type: 'Text', text: /^\s+5h còn 10% · 7d còn 80%  ↻03:00$/ })
+  const tk3 = await ui.find({ type: 'Text', text: /^\s+5h còn\s+10% · 7d còn\s+80%  ↻03:00$/ })
   expect(tk3?.props.color).toBe('warning')
   expect(await ui.find({ type: 'Text', text: /^TK4$/ })).toBeDefined()
   const tk4 = await ui.find({ type: 'Text', text: /^\s+cần đăng nhập lại$/ })
@@ -462,7 +462,7 @@ test('JSON hợp lệ nhưng không có accounts: ghi quotaErr, giữ dữ liệ
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota: .*accounts/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^\s+5h còn 60%/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn\s+60%/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -603,7 +603,7 @@ test('cswap thoát mã 1 nhưng có JSON hợp lệ: vẫn đọc được dữ 
   st.exitCode = 1
   await status($)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /^\s+5h còn 60%/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn\s+60%/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota/ })).toBeUndefined()
   await ui.unmount()
 })
@@ -620,7 +620,7 @@ test('pct null: pane hiện "?" chứ không phải "còn 100%"', async ($, on) 
   await status($)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^TK2$/ })).toBeDefined() // không có email: dòng 1 là TK2
-  expect(await ui.find({ type: 'Text', text: /^\s+5h còn \?% · 7d còn 89%/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn\s+\?% · 7d còn\s+89%/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /còn 100%/ })).toBeUndefined()
   await ui.unmount()
 })
@@ -635,7 +635,7 @@ test('cswap lỗi: giữ dữ liệu cũ và hiện dòng lỗi', async ($, on) 
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota: .*cswap hỏng/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^\s+5h còn 60%/ })).toBeDefined() // số liệu cũ vẫn còn
+  expect(await ui.find({ type: 'Text', text: /^\s+5h còn\s+60%/ })).toBeDefined() // số liệu cũ vẫn còn
   await ui.unmount()
 })
 
@@ -1049,31 +1049,135 @@ test('worker lỗi (spawn chạy rồi thoát mã 1): việc là lỗi, viec_da_
   expect(items[0]?.session).toBe('s-err')
 })
 
-// ---- Cây ngang: đường nối liền ----
+// ---- Cây: con của Điều phối xếp dọc, cháu xếp ngang; đường nối co giãn theo hàng ----
 
-test('cây: một thẻ con nối ────▶; nhiều thẻ con có đường dọc liền (┬ đầu, ├ giữa, └ cuối), cả terminal lẫn desktop', async ($, on) => {
+test('cây: việc con của Điều phối xếp dọc (├─▶ / └─▶ + │), cháu xếp ngang (───▶, ─┬─▶ / └─▶); cột nối co giãn theo hàng, cả terminal / desktop / vscode', async ($, on) => {
   treeBase(on)
+  const SURFACES = ['terminal', 'desktop', 'vscode'] as const
+  const count = async (ui: { findAll: (q: never) => Promise<unknown[]> }, re: RegExp) => (await ui.findAll({ type: 'Text', text: re } as never)).length
   await spawn($, 'A', 'conductor:coder')
-  await $.tool.call({ tool: 'Read', file_path: 'a/1.go', agentId: 'ag-A', tool_use_id: 'r1' } as never)
-  await $.tool.call({ tool: 'Read', file_path: 'a/2.go', agentId: 'ag-A', tool_use_id: 'r2' } as never)
-  for (const surface of ['terminal', 'desktop'] as const) {
+  for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.findAll({ type: 'Text', text: /^────▶/ })).length).toBe(1)
-    expect((await ui.findAll({ type: 'Text', text: /^ {2}│/ })).length).toBe(0)
+    expect(await count(ui, /^└─▶$/)).toBe(1)
+    expect(await count(ui, /^├─▶$/)).toBe(0)
+    expect(await count(ui, /^│/)).toBe(0) // một con: không có đường dọc đi tiếp
     await ui.unmount()
   }
   await spawn($, 'B', 'conductor:search')
   await spawn($, 'C', 'conductor:search')
-  for (const surface of ['terminal', 'desktop'] as const) {
+  for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.findAll({ type: 'Text', text: /^──┬─▶/ })).length).toBe(1)
-    expect((await ui.findAll({ type: 'Text', text: /^ {2}├─▶/ })).length).toBe(1)
-    expect((await ui.findAll({ type: 'Text', text: /^ {2}└─▶/ })).length).toBe(1)
-    expect((await ui.findAll({ type: 'Text', text: /^────▶/ })).length).toBe(0)
-    // Thẻ A cao (có bước) nên đường dọc phải kéo dài suốt chiều cao của nó, không đứt giữa các thẻ.
-    expect((await ui.findAll({ type: 'Text', text: /^ {2}│/ })).length).toBeGreaterThanOrEqual(5)
+    expect(await count(ui, /^├─▶$/)).toBe(2)
+    expect(await count(ui, /^└─▶$/)).toBe(1)
+    expect(await count(ui, /^│ {2}$/)).toBeGreaterThan(0)
+    // Không đếm dòng: hàng kéo giãn cột nối, cột cắt phần thừa của lớp dòng │ nằm `absolute`.
+    expect((await ui.find({ key: 'edge-ag-A' }))?.props.alignItems).toBe('stretch')
+    const rail = await ui.find({ key: 'rail-ag-B' })
+    expect(rail?.props.overflow).toBe('hidden')
+    expect(rail?.props.position).toBe('relative')
+    expect((await ui.find({ key: 'root-kids' }))?.props.marginLeft).toBe(2)
     await ui.unmount()
   }
+  await spawn($, 'A1', 'conductor:search', 'ag-A')
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await count(ui, /^───▶$/)).toBe(1)
+  await ui.unmount()
+  await spawn($, 'A2', 'conductor:search', 'ag-A')
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await count(ui, /^─┬─▶$/)).toBe(1)
+  expect(await count(ui, /^ └─▶$/)).toBe(1)
+  expect(await count(ui, /^───▶$/)).toBe(0)
+  await ui.unmount()
+})
+
+test('cây: việc mới nhất lên đầu, ở tầng con lẫn tầng cháu', async ($, on) => {
+  treeBase(on)
+  for (const d of ['A', 'B', 'C']) await spawn($, d, 'conductor:search')
+  for (const d of ['C1', 'C2', 'C3']) await spawn($, d, 'conductor:search', 'ag-C')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const titles = (await ui.findAll({ type: 'Text', text: /^(A|B|C|C1|C2|C3)$/ })).map(x => x.text)
+  expect(titles).toEqual(['C', 'C3', 'C2', 'C1', 'B', 'A'])
+  await ui.unmount()
+})
+
+// ---- 0.8.0: nút ẩn / hiện email ----
+
+test('pane: 👁 Ẩn mail đổi email thành TK{n} và thẻ Điều phối thành "tài khoản app Claude"; bấm lại thì hiện; lựa chọn giữ sau session.start', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  presetStore = { jobs: [JOB({ email: 'a@example.com' })] }
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  on('ui.toast', () => ({ value: undefined }))
+  stubSession(on)
+  stubConv(on)
+  on('session.model', () => ({ value: 'claude-opus-5-5' }) as never)
+  await startSession($)
+  await clock.settle()
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // Mặc định: hiện email.
+  expect((await ui.find({ key: 'toggle-email' }))?.type).toBe('Button')
+  expect(await ui.find({ type: 'Text', text: /^👁 Ẩn mail$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^a@example\.com$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^a@example\.com · tài khoản điều phối$/ })).toBeDefined()
+  // Ẩn: không còn email ở đâu; TK2 (đậm, đang đăng nhập), "tài khoản app Claude", dòng việc gián đoạn ghi TK2.
+  await ui.press({ key: 'toggle-email' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /example\.com/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^TK2$/ }))?.props.bold).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /^tài khoản app Claude$/ }))?.props.dimColor).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /sonnet · TK2 · 7 bước/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^👁 Hiện mail$/ })).toBeDefined()
+  // Bấm lại: hiện như cũ.
+  await ui.press({ key: 'toggle-email' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /^a@example\.com$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /tài khoản app Claude/ })).toBeUndefined()
+  // Ẩn rồi mở phiên mới: vẫn ẩn (đọc từ $.store).
+  await ui.press({ key: 'toggle-email' })
+  await clock.settle()
+  await ui.unmount()
+  await startSession($)
+  await clock.settle()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /example\.com/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^tài khoản app Claude$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^👁 Hiện mail$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('toggle-email bấm hai lần liên tiếp (không chờ vẽ lại) → trở về hiện mail', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  await status($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await Promise.all([ui.press({ key: 'toggle-email' }), ui.press({ key: 'toggle-email' }).catch(() => undefined)])
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /^a@example\.com$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^👁 Ẩn mail$/ })).toBeDefined()
+  await ui.press({ key: 'toggle-email' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /^👁 Hiện mail$/ })).toBeDefined()
+  await ui.press({ key: 'toggle-email' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /^a@example\.com$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('ẩn mail: dòng email của thẻ CLI thành TK{n}, tiêu đề vẫn không có @TK', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on)
+  on('tool.call', () => ({ result: {} as never }))
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 2, tool_use_id: 'tu-e' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'toggle-email' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /example\.com/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^✓ CLI · haiku$/ })).toBeDefined()
+  const tk2 = await ui.findAll({ type: 'Text', text: /^TK2$/ })
+  expect(tk2.some(m => m.props.dimColor === true)).toBe(true) // dòng mờ trên thẻ CLI
+  await ui.unmount()
 })
 
 // ---- loai: review / tra-cuu / y-kien chạy trên tài khoản CLI ----
@@ -1160,7 +1264,9 @@ test('Write vào .ts từ subagent thì chặn kết thúc', async ($, on) => {
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
 })
 
-async function workerEdits($: Parameters<Parameters<typeof test>[1]>[0], on: On, git: { stdout: string; exitCode: number }) {
+async function workerEdits(
+  $: { tool: { run: (x: never) => Promise<unknown> }; classic: { Stop: (x: { stop_hook_active: boolean }) => Promise<{ block?: string }> } },
+  on: On, git: { stdout: string; exitCode: number }) {
   treeBase(on, false)
   on('classic.Stop', () => ({}))
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('xong')], git)
@@ -1307,8 +1413,8 @@ test('nút cập nhật chỉ hiện khi bản trên GitHub mới hơn bản đa
   await clock.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ key: 'update' }))?.type).toBe('Button')
-  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /bản 0\.6\.0/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /⟳ Cập nhật 0\.7\.0/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /· v0\.6\.0$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -1356,7 +1462,7 @@ test('mạng lỗi: dùng bản đã lưu trong store để hiện nút, không 
   await clock.settle()
   expect(seen.fetches).toBe(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0/ })).toBeDefined() // bản đã lưu
+  expect(await ui.find({ type: 'Text', text: /⟳ Cập nhật 0\.7\.0/ })).toBeDefined() // bản đã lưu
   await ui.unmount()
 })
 
@@ -1542,7 +1648,7 @@ test('bản trên GitHub có hậu tố (0.7.0-beta.1) chỉ lấy x.y.z; không
   await startSession($)
   await clock.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /⬆ Cập nhật bản 0\.7\.0$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /⟳ Cập nhật 0\.7\.0$/ })).toBeDefined()
   await ui.unmount()
 })
 

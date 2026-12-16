@@ -21,36 +21,40 @@ Việc có thể giao cho các tài khoản Claude khác (quản lý bằng `csw
 Pane:
 
 ```
-CONDUCTOR · 2 đang chạy · 4 việc
+CONDUCTOR  2 chạy · 4 việc · v0.8.0
+▾ Mở hết  ▸ Thu hết  🧹 Dọn  👁 Ẩn mail  ⟳ Cập nhật 0.8.1   (nút nhỏ, tự xuống dòng khi pane hẹp)
+
 TÀI KHOẢN · cập nhật 2' trước ↻
-a@example.com · đang đăng nhập  ★ ưu tiên   (đậm: đang đăng nhập; bấm nút để đổi mức)
-  5h còn 84% · 7d còn 86%  ↻03:00
-b@example.com  · thường
-  5h còn 10% · 7d còn 80%  ↻04:30           (vàng: quá ngưỡng)
-TK4  ⊘ không dùng                           (không có email thì hiện TK{số})
-  cần đăng nhập lại                         (đỏ)
-╭ ● Điều phối · opus ──╮──┬─▶ ╭ ✓ CLI tra cứu · haiku ─────╮
-│ ▾ 3 bước · 4'10      │  │   │ Tìm nơi gọi om-order        │
-╰──────────────────────╯  │   ╰─────────────────────────────╯
-                          ├─▶ ╭ ● CLI · sonnet ─────────────╮──▶ ╭ ● conductor:search · haiku ╮
-                          │   │ Sửa API om-order            │    ╰─────────────────────────────╯
-                          │   │ a@example.com               │
-                          │   │ ▾ 7 bước · 6'02 · ~0.12 USD │
-                          │   │ ✓ Edit handler/om_order.go  │
-                          │   │ ● Bash go test ./...        │
-                          │   ╰─────────────────────────────╯
-                          └─▶ ╭ ○ CLI review · sonnet ──────╮ …
+a@example.com             đang đăng nhập  ★ ưu tiên   (đậm: đang đăng nhập; bấm nút để đổi mức)
+  5h còn  84% · 7d còn  86%  ↻03:00
+b@example.com                             · thường
+  5h còn  10% · 7d còn  80%  ↻04:30                    (vàng: quá ngưỡng)
+TK4                                       ⊘ không dùng  (không có email, hoặc đang ẩn mail: TK{số})
+  cần đăng nhập lại                                    (đỏ)
+
+╭ ● Điều phối · opus ─────────╮
+│ a@example.com · tài khoản…  │
+│ ▸ 3 bước · 4'10             │
+╰─────────────────────────────╯
+  ├─▶ ╭ ● CLI review · sonnet ──────╮      (việc con: xếp dọc, thụt 2, mới nhất ở trên)
+  │   │ Kiểm diff om-order          │
+  │   ╰─────────────────────────────╯
+  └─▶ ╭ ● CLI · sonnet ─────────────╮─┬─▶ ╭ ● conductor:search ╮   (cháu: xếp ngang bên phải cha)
+      │ Sửa API om-order            │ │   ╰────────────────────╯
+      │ a@example.com               │ └─▶ ╭ ✓ conductor:search ╮
+      │ ▸ 7 bước · 6'02 · ~0.12 USD │     ╰────────────────────╯
+      ╰─────────────────────────────╯
 ```
 
-Đường nối dọc chạy liền từ thẻ con đầu đến thẻ con cuối (mỗi thẻ rẽ ra bằng `▶`). Box của API plugin không có viền từng cạnh, nên đường dọc là các dòng chữ cao đúng bằng cây con của từng thẻ (tính từ số bước đang hiện); thẻ bị bọc dòng bất thường thì đường có thể lệch một dòng.
+Từ 0.8.0: việc con của Điều phối xếp dọc ngay dưới thẻ Điều phối (cháu vẫn xếp ngang), mới nhất lên đầu ở mọi tầng; đường nối co giãn theo chiều cao thật của hàng nên không lệch; nút **👁 Ẩn mail** (`toggle-email`, lưu `$.store` khoá `hideEmail`) đổi email thành `TK{số}` / "tài khoản app Claude".
 
 Thẻ CLI hiện email tài khoản ở dòng mờ; tiêu đề chỉ có `@TK{số}` khi tài khoản không có email. Việc `review` / `tra-cuu` / `y-kien` có nhãn riêng: `CLI review · sonnet`.
 
-Mọi thẻ **thu gọn mặc định** (chỉ thấy tiêu đề và dòng `▸ n bước`); bấm `▸` / `▾` để mở từng thẻ. Hai nút nhỏ ở hàng `CONDUCTOR`: **▾ Mở hết** và **▸ Thu hết**. Trạng thái các thẻ đang mở lưu trong atom `expanded` (`lasts: "transcript"`).
+Mọi thẻ **thu gọn mặc định** (chỉ thấy tiêu đề và dòng `▸ n bước`); bấm `▸` / `▾` để mở từng thẻ. Hai nút nhỏ ở hàng nút dưới `CONDUCTOR`: **▾ Mở hết** và **▸ Thu hết**. Trạng thái các thẻ đang mở lưu trong atom `expanded` (`lasts: "transcript"`).
 
 ## Dọn việc xong và VIỆC CHỜ (0.7.0)
 
-**🧹 Dọn việc xong** (nút `clear-done` ở hàng `CONDUCTOR`, cạnh Mở hết / Thu hết; lệnh `/conductor don`): bỏ khỏi cây các nút đã xong (`✓`). Giữ nút gốc, nút đang chạy / lỗi / treo, và mọi nút cha của các nút giữ lại (không để nút con mồ côi). Cây ghi lại với `lasts: "transcript"`. Nhật ký việc (VIỆC TRƯỚC ĐÓ, `viec_da_giao`) không đụng.
+**🧹 Dọn** (nút `clear-done` ở hàng nút dưới `CONDUCTOR`, cạnh Mở hết / Thu hết; lệnh `/conductor don`): bỏ khỏi cây các nút đã xong (`✓`). Giữ nút gốc, nút đang chạy / lỗi / treo, và mọi nút cha của các nút giữ lại (không để nút con mồ côi). Cây ghi lại với `lasts: "transcript"`. Nhật ký việc (VIỆC TRƯỚC ĐÓ, `viec_da_giao`) không đụng.
 
 **VIỆC CHỜ · n** nằm trên cây, dưới khối tài khoản và VIỆC TRƯỚC ĐÓ. `n` = việc đang làm + việc chờ + câu hỏi chờ + việc gián đoạn. Bấm tiêu đề (`pending-toggle`) để thu gọn / mở; mặc định **mở** (atom `pendingClosed`, mặc định `false`). Mỗi phần chỉ hiện khi có dữ liệu; không phần nào có dữ liệu thì cả khối ẩn.
 
@@ -75,8 +79,8 @@ Tool `cho_tra_loi` (`them?: string[]`, `xong?: string[]`, `xoa_het?: boolean`), 
 ## Cập nhật plugin
 
 - Lúc `session.start` (phiên chính, không phải worker) plugin đọc bản đang cài (`.claude-plugin/plugin.json`) và hỏi bản mới nhất ở `raw.githubusercontent.com/Tuanh4198/conductor/main/.claude-plugin/plugin.json`; kiểm khi mở phiên (mỗi lần mở một lần hỏi mạng, không đệm theo giờ; mạng lỗi thì dùng bản đã lưu ở `$.store` khoá `latestVersion`).
-- Có bản mới hơn (so semver) thì hàng `CONDUCTOR` hiện **⬆ Cập nhật bản x.y.z**; không có thì chỉ hiện mờ `· bản x.y.z`.
-- Bấm nút (hoặc gõ `/conductor update`) chạy `claude plugin marketplace update conductor` rồi `claude plugin update conductor@conductor` (mỗi lệnh tối đa 120 giây), hiện "đang cập nhật…". Xong: toast "Đã cập nhật lên x.y.z, đang nạp lại plugin…" và plugin tự chạy lệnh built-in `/reload-plugins` (`$.command.run({ command: 'reload-plugins' })`), không cần Reload Window. Nếu nạp lại bị từ chối / lỗi: nút đổi thành `↻ Reload để áp dụng` (bấm để gọi lại `/reload-plugins`; vẫn lỗi thì toast hướng dẫn Reload Window hoặc mở phiên mới). Cập nhật lỗi: toast lỗi ngắn, nút còn để thử lại. `/conductor reload` chỉ nạp lại plugin.
+- Có bản mới hơn (so semver) thì hàng nút hiện **⟳ Cập nhật x.y.z**; không có thì chỉ có `vx.y.z` mờ ở dòng `CONDUCTOR`.
+- Bấm nút (hoặc gõ `/conductor update`) chạy `claude plugin marketplace update conductor` rồi `claude plugin update conductor@conductor` (mỗi lệnh tối đa 120 giây), hiện "⏳ đang cập nhật…". Xong: toast "Đã cập nhật lên x.y.z, đang nạp lại plugin…" và plugin tự chạy lệnh built-in `/reload-plugins` (`$.command.run({ command: 'reload-plugins' })`), không cần Reload Window. Nếu nạp lại bị từ chối / lỗi: nút đổi thành `↻ Reload để áp dụng` (bấm để gọi lại `/reload-plugins`; vẫn lỗi thì toast hướng dẫn Reload Window hoặc mở phiên mới). Cập nhật lỗi: toast lỗi ngắn, nút còn để thử lại. `/conductor reload` chỉ nạp lại plugin.
 
 ## Tiết kiệm token tài khoản điều phối
 
