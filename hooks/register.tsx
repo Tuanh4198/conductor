@@ -734,14 +734,16 @@ function changedFiles(lines: string[] | undefined): string {
 
 const DOC_EXT = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc'])
 const DOC_NAMES = new Set(['readme', 'changelog', 'license', 'notice'])
-const BEHAVIOR_DIRS = new Set(['agents', 'commands', 'skills', 'hooks'])
+const BEHAVIOR_DIRS = new Set(['agents', 'commands', 'skills', 'hooks', '.claude'])
+/** Tên file (đã hạ chữ thường) đổi hành vi dù đuôi .md/.txt. */
+const BEHAVIOR_FILES = /^(cmakelists\.txt|requirements[^/]*\.txt|constraints[^/]*\.txt|claude\.md|agents\.md)$/
 /** File chỉ là tài liệu (không cần review): đuôi .md/.mdx/.txt/.rst/.adoc, hoặc README/CHANGELOG/LICENSE/NOTICE không đuôi. Còn lại là code. */
 function isDocFile(path: string): boolean {
   const parts = path.replace(/\\/g, '/').toLowerCase().split('/')
   const base = parts.pop() ?? ''
   if (!base) return false // thư mục (untracked "dir/"): không rõ → coi là code
   // File nằm trong thư mục agents/commands/skills/hooks (hoặc requirements.txt) đổi hành vi → là code dù đuôi .md/.txt.
-  if (base === 'requirements.txt' || parts.some(s => BEHAVIOR_DIRS.has(s))) return false
+  if (BEHAVIOR_FILES.test(base) || parts.some(s => BEHAVIOR_DIRS.has(s))) return false
   const dot = base.lastIndexOf('.')
   return dot === -1 ? DOC_NAMES.has(base) : DOC_EXT.has(base.slice(dot))
 }

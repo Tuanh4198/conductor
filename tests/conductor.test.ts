@@ -1188,6 +1188,17 @@ test('giao_viec cho_sua: requirements.txt → dirty', async ($, on) => {
   expect(await workerEdits($, on, { stdout: ' M requirements.txt\n', exitCode: 0 })).toContain('chưa review')
 })
 
+for (const [name, file] of [
+  ['CMakeLists.txt', 'CMakeLists.txt'],
+  ['requirements-dev.txt', 'req/requirements-dev.txt'],
+  ['CLAUDE.md', 'CLAUDE.md'],
+  ['.claude/x.md', '.claude/x.md'],
+] as const) {
+  test(`giao_viec cho_sua: ${name} → dirty`, async ($, on) => {
+    expect(await workerEdits($, on, { stdout: ` M ${file}\n`, exitCode: 0 })).toContain('chưa review')
+  })
+}
+
 test('giao_viec cho_sua: git sạch (worker có thể đã commit / stash) → dirty', async ($, on) => {
   expect(await workerEdits($, on, { stdout: '', exitCode: 0 })).toContain('chưa review')
 })
