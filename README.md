@@ -20,7 +20,10 @@ Pane:
 
 ```
 CONDUCTOR · 2 đang chạy · 4 việc
-TK2* 5h 16% · 7d 14%   TK4 relogin_required
+TÀI KHOẢN · cập nhật 2' trước ↻
+TK2*  5h còn 84% · 7d còn 86%  ↻03:00
+TK3  5h còn 10% · 7d còn 80%  ↻04:30      (vàng: quá ngưỡng)
+TK4  cần đăng nhập lại                     (đỏ)
 ╭ ● Điều phối · opus ──╮──┬─▶ ╭ ✓ conductor:search · haiku ╮
 │ ▾ 3 bước · 4'10      │  │   │ Tìm nơi gọi om-order        │
 ╰──────────────────────╯  │   ╰─────────────────────────────╯
@@ -60,6 +63,7 @@ Cấu hình (`userConfig`, sửa trong `/config` hoặc `pluginConfigs.conductor
 | `max5h` / `max7d` | `85` / `90` | Ngưỡng quota (%) không giao thêm |
 | `activePenalty` | `15` | Điểm phạt tài khoản đang đăng nhập |
 | `idleMinutes` / `hardMinutes` | `5` / `90` | Phút im lặng coi là treo / trần một worker |
+| `quotaRefreshMinutes` | `5` | Pane đọc quota cswap tối đa một lần mỗi chừng này phút; nút ↻, lúc giao việc và khi worker xong thì đọc ngay |
 
 ## Cài đặt
 

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { ConductorNode } from '../types'
+import type { ConductorNode, QuotaAccount } from '../types'
 import { PANE, addNode, addStep, endNode, endStep, ensureMain, nodeByToolUse, renderPane, stepLabel } from './tree.tsx'
 
 type Api = EngineInterface
@@ -15,7 +15,10 @@ const dirty = atom({ plugin: 'conductor', key: 'dirty' } as const, false)
 const running = atom({ plugin: 'conductor', key: 'running' } as const, 0)
 // Cùng địa chỉ với atom trong tree.tsx (trình kiểm tra cần atom khai báo trong chính file dùng nó).
 const tree = atom({ plugin: 'conductor', key: 'tree' } as const, {} as Record<string, ConductorNode>, { shape: 'tree-1' })
-const quota = atom({ plugin: 'conductor', key: 'quota' } as const, '')
+const accounts = atom({ plugin: 'conductor', key: 'accounts' } as const, [] as QuotaAccount[], { shape: 'accounts-1' })
+const quotaAt = atom({ plugin: 'conductor', key: 'quotaAt' } as const, 0)
+const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, '')
+const quotaBusy = atom({ plugin: 'conductor', key: 'quotaBusy' } as const, false)
 const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
 
 /** Tool phiên chính không được dùng: buộc giao cho worker. */
@@ -30,7 +33,7 @@ const BASH_WRITE =
  * Tài khoản và subagent tự phát hiện: tài khoản từ `cswap list --json` (loại bỏ bằng `cswap disable`),
  * subagent qua sự kiện spawn; cấu hình chỉ chỉnh ngưỡng, model, thời gian treo, tự mở pane.
  */
-type Cfg = { model: Record<string, string>; max5h: number; max7d: number; activePenalty: number; idleMs: number; hardMs: number; openPanel: boolean }
+type Cfg = { model: Record<string, string>; max5h: number; max7d: number; activePenalty: number; idleMs: number; hardMs: number; openPanel: boolean; quotaTtlMs: number }
 const DEFAULT_CFG: Cfg = {
   model: { nhe: 'haiku', thuong: 'sonnet', kho: 'opus' },
   max5h: 85,
@@ -39,6 +42,7 @@ const DEFAULT_CFG: Cfg = {
   idleMs: 5 * 60_000,
   hardMs: 90 * 60_000,
   openPanel: true,
+  quotaTtlMs: 5 * 60_000,
 }
 let CFG: Cfg = DEFAULT_CFG
 
@@ -53,6 +57,7 @@ function readCfg(o: PluginOptions): Cfg {
     idleMs: num('idleMinutes', 5) * 60_000,
     hardMs: num('hardMinutes', 90) * 60_000,
     openPanel: typeof o.openPanel === 'boolean' ? o.openPanel : DEFAULT_CFG.openPanel,
+    quotaTtlMs: Math.max(0, num('quotaRefreshMinutes', 5)) * 60_000,
   }
 }
 
@@ -85,17 +90,18 @@ Bạn là worker được giao việc. Trước khi làm, tự đánh giá:
 - Việc còn lớn (nhiều phần độc lập, nhiều module, hoặc cần tra cứu rộng trước): chia nhỏ, giao subagent \`conductor:search\` / \`conductor:coder\` / \`conductor:batch\` (gọi song song phần độc lập), rồi tự ghép và kiểm kết quả.
 - Không chia chỉ để chuyển lời; mỗi phần giao đi phải có brief đầy đủ. Trả về cho cấp trên kết quả đã ghép, không dán nguyên báo cáo con.`
 
-type Usage = { pct?: number; resetsAt?: string } | null | undefined
-type Account = {
+type Usage = { pct?: number | null; resetsAt?: string } | null | undefined
+type RawAccount = {
   number: number
   active?: boolean
   usageStatus?: string
   usage?: { fiveHour?: Usage; sevenDay?: Usage } | null
 }
+type Account = QuotaAccount
 
 /** Chọn tài khoản còn nhiều quota nhất; trả lý do khi không có. */
 function pickAccount(accounts: Account[], forced?: number): { account?: Account; why: string } {
-  const usable = accounts.filter(a => a.usageStatus === 'ok' && a.usage)
+  const usable = accounts.filter(a => a.status === 'ok' && a.hasUsage)
   if (forced !== undefined) {
     const a = usable.find(x => x.number === forced)
     return a
@@ -104,8 +110,8 @@ function pickAccount(accounts: Account[], forced?: number): { account?: Account;
   }
   const scored = usable
     .map(a => {
-      const h5 = a.usage?.fiveHour?.pct ?? 100
-      const d7 = a.usage?.sevenDay?.pct ?? 100
+      const h5 = a.h5 ?? 100
+      const d7 = a.d7 ?? 100
       return { a, h5, d7, score: Math.max(h5, d7) + (a.active ? CFG.activePenalty : 0) }
     })
     .filter(x => x.h5 < CFG.max5h && x.d7 < CFG.max7d)
@@ -113,7 +119,7 @@ function pickAccount(accounts: Account[], forced?: number): { account?: Account;
   const best = scored[0]
   if (best) return { account: best.a, why: `tài khoản ${best.a.number}: 5 giờ ${best.h5}%, 7 ngày ${best.d7}%` }
   const resets = usable
-    .map(a => a.usage?.fiveHour?.resetsAt)
+    .map(a => a.h5Reset)
     .filter((x): x is string => !!x)
     .sort()
   return {
@@ -123,14 +129,75 @@ function pickAccount(accounts: Account[], forced?: number): { account?: Account;
 
 async function readAccounts($: Api): Promise<Account[]> {
   const list = await $.process.run(['cswap', 'list', '--json'], { timeoutMs: 60_000 })
-  // cswap có thể in thêm dòng thông báo: chỉ đọc khối JSON.
+  // cswap có thể in thêm dòng thông báo và thoát mã khác 0 mà vẫn có JSON: chỉ cần khối JSON đọc được.
   const start = list.stdout.indexOf('{')
-  const accounts = (JSON.parse(list.stdout.slice(start)) as { accounts?: Account[] }).accounts ?? []
-  const line = accounts
-    .map(a => (a.usageStatus === 'ok' && a.usage ? `TK${a.number}${a.active ? '*' : ''} 5h ${a.usage.fiveHour?.pct ?? '?'}% · 7d ${a.usage.sevenDay?.pct ?? '?'}%` : `TK${a.number} ${a.usageStatus ?? '?'}`))
-    .join('   ')
-  await update($, quota, () => line)
-  return accounts
+  let raw: RawAccount[]
+  try {
+    if (start < 0) throw new Error('không có JSON')
+    raw = (JSON.parse(list.stdout.slice(start)) as { accounts?: RawAccount[] }).accounts ?? []
+  } catch (err) {
+    const se = list.stderr.trim().slice(0, 150)
+    throw new Error(`cswap không trả JSON đọc được (mã ${list.exitCode}${se ? `, ${se}` : ''}): ${String(err).slice(0, 80)}`)
+  }
+  const pct = (u: Usage) => (u?.pct != null ? u.pct : undefined)
+  return raw.map(a => {
+    const out: Account = { number: a.number, active: !!a.active, status: a.usageStatus ?? '?', hasUsage: !!a.usage }
+    const h5 = pct(a.usage?.fiveHour)
+    const d7 = pct(a.usage?.sevenDay)
+    if (h5 !== undefined) out.h5 = h5
+    if (d7 !== undefined) out.d7 = d7
+    if (a.usage?.fiveHour?.resetsAt) out.h5Reset = a.usage.fiveHour.resetsAt
+    if (a.usage?.sevenDay?.resetsAt) out.d7Reset = a.usage.sevenDay.resetsAt
+    return out
+  })
+}
+
+/** Lần chạy cswap đang diễn ra (chỉ đặt khi thật sự chạy): hai lần đọc không bao giờ chạy cswap cùng lúc. Giá trị: lỗi ('' nếu không lỗi). */
+let reading: Promise<string> | undefined
+
+async function doRead($: Api): Promise<string> {
+  await update($, quotaBusy, () => true)
+  try {
+    const now = await $.clock.now().catch(() => 0)
+    const list = await readAccounts($)
+    await update($, accounts, () => list)
+    if (now > 0) await update($, quotaAt, () => now) // không đọc được đồng hồ thì không ghi mốc giả
+    await update($, quotaErr, () => '')
+    return ''
+  } catch (err) {
+    const msg = String(err).slice(0, 200)
+    await update($, quotaErr, () => msg)
+    return msg
+  } finally {
+    await update($, quotaBusy, () => false)
+  }
+}
+
+/**
+ * Đọc quota vào atom. Không ép (force=false) thì bỏ qua khi lần đọc thành công gần nhất còn trong TTL;
+ * ép thì luôn có một lần đọc mới (chờ lần đang chạy nếu có, vì nó cũng mới).
+ * Lỗi chỉ ghi vào quotaErr, dữ liệu cũ giữ nguyên. Không bao giờ throw; trả lỗi ('' nếu không lỗi).
+ */
+async function refreshAccounts($: Api, force = false): Promise<string> {
+  try {
+    if (!force) {
+      const now = await $.clock.now().catch(() => 0)
+      const at = await read($, quotaAt)
+      if (at > 0 && now > 0 && now - at < CFG.quotaTtlMs) return ''
+    }
+    if (reading) return await reading
+    const run = (async () => {
+      try {
+        return await doRead($)
+      } finally {
+        reading = undefined
+      }
+    })()
+    reading = run
+    return await run
+  } catch (err) {
+    return String(err).slice(0, 200)
+  }
 }
 
 async function refreshStatus($: Api, extra = '') {
@@ -256,6 +323,7 @@ function quiet(p: Promise<unknown>): Promise<void> {
   )
 }
 let stepSeq = 0
+let timersStarted = false
 
 async function isWorker($: Api): Promise<boolean> {
   return (await $.env.get('CONDUCTOR_WORKER')) === '1'
@@ -285,15 +353,25 @@ export const register: Register = (on, options) => {
     })
     await quiet(ensureMain($))
     await refreshStatus($)
-    void readAccounts($).catch(() => undefined)
+    void refreshAccounts($, true)
     if (CFG.openPanel) void $.ui.open({ id: PANE, title: 'Conductor' }).catch(() => undefined)
-    // Vẽ lại mỗi 5 giây khi có việc đang chạy (thời gian chạy tăng dần).
-    $.clock.every(5_000, () => {
-      void (async () => {
-        const t = await read($, tree)
-        if (Object.values(t).some(n => n.id !== 'main' && n.state === 'run')) await update($, tick, n => n + 1)
-      })().catch(() => undefined)
-    })
+    if (!timersStarted) {
+      timersStarted = true // mỗi hẹn giờ chỉ đăng ký một lần cho mỗi bản module
+      // Mỗi phút gọi đọc không ép: chỉ thật sự chạy cswap khi quá TTL; vẽ lại để "X' trước" tăng dần.
+      $.clock.every(60_000, () => {
+        void (async () => {
+          await refreshAccounts($)
+          await update($, tick, n => n + 1)
+        })().catch(() => undefined)
+      })
+      // Vẽ lại mỗi 5 giây khi có việc đang chạy (thời gian chạy tăng dần).
+      $.clock.every(5_000, () => {
+        void (async () => {
+          const t = await read($, tree)
+          if (Object.values(t).some(n => n.id !== 'main' && n.state === 'run')) await update($, tick, n => n + 1)
+        })().catch(() => undefined)
+      })
+    }
     return next(e)
   })
 
@@ -361,7 +439,7 @@ export const register: Register = (on, options) => {
     }
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => renderPane($, e))
+  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => renderPane($, e, { onRefresh: () => void refreshAccounts($, true), max5h: CFG.max5h, max7d: CFG.max7d }))
 
   // Quy tắc luôn có trong system prompt. Phiên chính (đã bị ẩn Edit): điều phối.
   // Subagent có cả Agent lẫn Edit: tự đánh giá, việc còn lớn thì chia tiếp.
@@ -418,13 +496,9 @@ export const register: Register = (on, options) => {
     const model = CFG.model[input.muc] ?? 'sonnet'
     const text = (t: string) => ({ result: t })
 
-    let accounts: Account[]
-    try {
-      accounts = await readAccounts($)
-    } catch (err) {
-      return text(`Không đọc được quota từ cswap: ${String(err).slice(0, 300)}`)
-    }
-    const { account, why } = pickAccount(accounts, input.tai_khoan)
+    const err = await refreshAccounts($, true)
+    if (err) return text(`Không đọc được quota từ cswap: ${err}`)
+    const { account, why } = pickAccount(await read($, accounts), input.tai_khoan)
     if (!account) return text(`Không giao được: ${why}. Tự làm bằng subagent, hạ mức, hoặc chờ quota.`)
 
     const argv = ['cswap', 'run', String(account.number), '--', '-p', '--model', model, '--output-format', 'stream-json', '--verbose']
@@ -477,6 +551,7 @@ export const register: Register = (on, options) => {
     } finally {
       await update($, running, n => Math.max(0, n - 1))
       await refreshStatus($)
+      void refreshAccounts($, true) // quota đã đổi sau việc vừa xong; không chờ
     }
   })
 
@@ -501,21 +576,18 @@ export const register: Register = (on, options) => {
       return { text: `Điều phối: ${arg === 'on' ? 'BẬT' : 'TẮT'}. Danh sách tool của phiên chính đổi từ phiên/nén context kế tiếp.` }
     }
     const [en, d, n] = [await read($, enabled), await read($, dirty), await read($, running)]
-    let quota: string
-    try {
-      quota = (await readAccounts($))
-        .map(
-          a =>
-            `- Tài khoản ${a.number}${a.active ? ' (đang đăng nhập)' : ''}: ${
-              a.usageStatus === 'ok' && a.usage
-                ? `5 giờ ${a.usage.fiveHour?.pct ?? '?'}%, 7 ngày ${a.usage.sevenDay?.pct ?? '?'}%`
-                : `không dùng được (${a.usageStatus ?? '?'})`
-            }`,
-        )
-        .join('\n')
-    } catch (err) {
-      quota = `Không đọc được cswap: ${String(err).slice(0, 200)}`
-    }
+    const err = await refreshAccounts($, true)
+    let quota = (await read($, accounts))
+      .map(
+        a =>
+          `- Tài khoản ${a.number}${a.active ? ' (đang đăng nhập)' : ''}: ${
+            a.status === 'ok' && a.hasUsage
+              ? `5 giờ ${a.h5 ?? '?'}%, 7 ngày ${a.d7 ?? '?'}%`
+              : `không dùng được (${a.status})`
+          }`,
+      )
+      .join('\n')
+    if (err) quota = `Không đọc được cswap: ${err}${quota ? `\n(số liệu cũ)\n${quota}` : ''}`
     return { text: `Điều phối: ${en ? 'BẬT' : 'TẮT'} · chưa review: ${d ? 'có' : 'không'} · việc cswap đang chạy: ${n}\n${quota}` }
   })
 }

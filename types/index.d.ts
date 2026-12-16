@@ -30,6 +30,22 @@ export type ConductorNode = {
   cost?: number
 }
 
+/** Một tài khoản cswap với quota còn lại (đọc từ `cswap list --json`). */
+export type QuotaAccount = {
+  number: number
+  active: boolean
+  /** usageStatus của cswap: 'ok', 'relogin_required', … */
+  status: string
+  /** cswap có trả đối tượng usage (kể cả khi thiếu % từng cửa sổ). */
+  hasUsage: boolean
+  /** % đã dùng trong cửa sổ 5 giờ / 7 ngày. */
+  h5?: number
+  d7?: number
+  /** Thời điểm đặt lại (ISO). */
+  h5Reset?: string
+  d7Reset?: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     conductor: {
@@ -43,8 +59,14 @@ declare module 'claude-code' {
       tree: Shaped<Record<string, ConductorNode>>
       /** Các nút đang thu gọn. */
       collapsed: Shaped<string[]>
-      /** Dòng quota cswap gần nhất. */
-      quota: string
+      /** Quota các tài khoản cswap, lần đọc thành công gần nhất. */
+      accounts: Shaped<QuotaAccount[]>
+      /** Lần đọc quota thành công gần nhất (ms, `$.clock.now()`); 0 = chưa đọc. */
+      quotaAt: number
+      /** Lỗi của lần đọc quota gần nhất; rỗng nếu không lỗi. */
+      quotaErr: string
+      /** Đang chạy `cswap list`. */
+      quotaBusy: boolean
       /** Nhịp vẽ lại để thời gian chạy tăng dần. */
       tick: number
     }

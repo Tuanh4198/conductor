@@ -121,6 +121,7 @@ test('giao_viec cho_sua + tiep_phien truyền đúng cờ', async ($, on) => {
 
 test('mọi tài khoản quá ngưỡng thì không giao', async ($, on) => {
   mock.env(on, {})
+  mock.clock(on)
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), [])
   const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
   expect(spawned.length).toBe(0)
@@ -304,4 +305,134 @@ test('cấu hình: model theo mức và ngưỡng quota lấy từ userConfig', 
   await $.tool.run({ tool: TOOL, viec: 'x', muc: 'thuong', cho_sua: false } as never)
   // TK3 40% vượt ngưỡng 30% → chọn TK2; model lấy từ cấu hình.
   expect(spawned[0]?.slice(0, 7)).toEqual(['cswap', 'run', '2', '--', '-p', '--model', 'claude-sonnet-5-5'])
+})
+
+// ---- Quota: danh sách tài khoản trên pane, đọc rẻ theo TTL ----
+
+const T0 = Date.parse('2026-12-15T10:00:00Z')
+
+/** Giả lập cswap có đếm số lần `list` và có thể báo lỗi. */
+function countingCswap(on: On, list: string) {
+  const state = { reads: 0, fail: false, exitCode: 0 }
+  on('ui.status', () => ({ value: undefined }))
+  on('command.run', () => ({ text: '' }))
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] !== 'cswap') return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    state.reads++
+    if (state.fail) return { value: { exitCode: 1, stdout: '', stderr: 'cswap hỏng', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: state.exitCode, stdout: list, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  return state
+}
+
+/** Mở phiên để đăng ký hẹn giờ mỗi phút của plugin. */
+async function startSession($: { session: { start: (x: never) => Promise<unknown> } }, on: On) {
+  on('command.register', () => ({ value: undefined }) as never)
+  on('tool.register', () => ({ value: undefined }) as never)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('session.start', () => ({ cwd: 'C:/repo' }) as never)
+  await $.session.start({ source: 'startup', cwd: 'C:/repo' } as never)
+}
+
+const status = ($: { command: { run: (x: never) => Promise<unknown> } }) => $.command.run({ command: 'conductor', args: 'status' } as never)
+
+test('pane: danh sách tài khoản với % còn lại, giờ đặt lại; cần đăng nhập lại màu đỏ; quá ngưỡng màu vàng', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  countingCswap(on, ACCOUNTS({ h5: 90, d7: 20 }))
+  await status($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /TÀI KHOẢN · cập nhật 0' trước/ })).toBeDefined()
+  expect((await ui.find({ key: 'quota-refresh' }))?.type).toBe('Button')
+  expect((await ui.find({ type: 'Text', text: /^TK2\*  5h còn 66% · 7d còn 89%$/ }))?.props.color).toBeUndefined()
+  // TK3: 5h dùng 90% ≥ ngưỡng 85% → vàng; đặt lại 20:00Z = 03:00 giờ VN, trong vòng 24 giờ nên chỉ có HH:mm.
+  const tk3 = await ui.find({ type: 'Text', text: /^TK3  5h còn 10% · 7d còn 80%  ↻03:00$/ })
+  expect(tk3?.props.color).toBe('warning')
+  const tk4 = await ui.find({ type: 'Text', text: /^TK4  cần đăng nhập lại$/ })
+  expect(tk4?.props.color).toBe('error')
+  await ui.unmount()
+})
+
+test('đọc không ép: trong TTL không gọi cswap lại, quá TTL thì gọi', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  await startSession($, on)
+  await clock.settle()
+  expect(st.reads).toBe(1) // session.start đọc ép
+  await clock.advance(60_000 * 4) // 4 lần hẹn giờ mỗi phút, còn trong TTL 5 phút
+  expect(st.reads).toBe(1)
+  await clock.advance(60_000 * 2) // phút thứ 6: quá TTL
+  expect(st.reads).toBe(2)
+})
+
+test('nút ↻ ép đọc ngay dù còn trong TTL', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  await status($)
+  expect(st.reads).toBe(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'quota-refresh' })
+  await clock.settle()
+  expect(st.reads).toBe(2)
+  await ui.unmount()
+})
+
+test('ép đọc khi lần đọc không ép đang bị TTL bỏ qua: cswap vẫn được gọi', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  await startSession($, on)
+  await clock.settle()
+  expect(st.reads).toBe(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const advancing = clock.advance(60_000) // hẹn giờ phút gọi đọc không ép (còn trong TTL → bỏ qua)
+  await ui.press({ key: 'quota-refresh' })
+  await advancing
+  await clock.settle()
+  expect(st.reads).toBe(2)
+  await ui.unmount()
+})
+
+test('cswap thoát mã 1 nhưng có JSON hợp lệ: vẫn đọc được dữ liệu, không báo lỗi', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  const st = countingCswap(on, ACCOUNTS({ h5: 40, d7: 20 }))
+  st.exitCode = 1
+  await status($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^TK3  5h còn 60%/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('pct null: pane hiện "?" chứ không phải "còn 100%"', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  countingCswap(
+    on,
+    JSON.stringify({
+      accounts: [{ number: 2, active: true, usageStatus: 'ok', usage: { fiveHour: { pct: null }, sevenDay: { pct: 11 } } }],
+    }),
+  )
+  await status($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^TK2\*  5h còn \?% · 7d còn 89%/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /còn 100%/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('cswap lỗi: giữ dữ liệu cũ và hiện dòng lỗi', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  const st = countingCswap(on, ACCOUNTS({ h5: 40, d7: 20 }))
+  await status($)
+  st.fail = true
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'quota-refresh' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /Lỗi đọc quota: .*cswap hỏng/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^TK3  5h còn 60%/ })).toBeDefined() // số liệu cũ vẫn còn
+  await ui.unmount()
 })

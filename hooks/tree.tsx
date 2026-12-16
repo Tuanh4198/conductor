@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Hook } from 'claude-code'
 
-import type { ConductorNode, ConductorStep } from '../types'
+import type { ConductorNode, ConductorStep, QuotaAccount } from '../types'
 
 type RenderEvent = Parameters<Hook<'ui.render'>>[1]
 
@@ -9,7 +9,10 @@ export const PANE = 'conductor-tree'
 
 export const tree = atom({ plugin: 'conductor', key: 'tree' } as const, {} as Record<string, ConductorNode>, { shape: 'tree-1' })
 export const collapsed = atom({ plugin: 'conductor', key: 'collapsed' } as const, [] as string[], { shape: 'collapsed-1' })
-export const quota = atom({ plugin: 'conductor', key: 'quota' } as const, '')
+export const accounts = atom({ plugin: 'conductor', key: 'accounts' } as const, [] as QuotaAccount[], { shape: 'accounts-1' })
+export const quotaAt = atom({ plugin: 'conductor', key: 'quotaAt' } as const, 0)
+export const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, '')
+export const quotaBusy = atom({ plugin: 'conductor', key: 'quotaBusy' } as const, false)
 export const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
 
 /** Giới hạn để cây không phình mãi trong phiên dài. */
@@ -109,16 +112,31 @@ function fmtDuration(ms: number): string {
   return m < 60 ? `${m}'${String(s % 60).padStart(2, '0')}` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}`
 }
 
+/** Giờ Việt Nam (UTC+7): HH:mm, thêm DD/MM khi cách `now` hơn 24 giờ. */
+function fmtReset(iso: string | undefined, now: number): string {
+  const ms = iso ? Date.parse(iso) : NaN
+  if (!Number.isFinite(ms)) return ''
+  const d = new Date(ms + 7 * 3_600_000)
+  const p = (n: number) => String(n).padStart(2, '0')
+  const hm = `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`
+  return ms - now > 24 * 3_600_000 ? `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)} ${hm}` : hm
+}
+
+const left = (pct: number | undefined) => (pct == null ? '?' : String(Math.max(0, Math.round(100 - pct))))
+
 const ICON: Record<string, string> = { run: '●', ok: '✓', err: '✗', hang: '⚠' }
 const COLOR: Record<string, string> = { run: 'claude', ok: 'success', err: 'error', hang: 'warning' }
 
 /** Vẽ pane: cây ngang trái → phải, mỗi nút là một thẻ có các bước bên trong. */
-export async function renderPane($: EngineInterface, e: RenderEvent) {
+export async function renderPane($: EngineInterface, e: RenderEvent, quotaOpts: { onRefresh: () => void; max5h: number; max7d: number }) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const t = await read($, tree)
   const closed = new Set(await read($, collapsed))
-  const q = await read($, quota)
-  await read($, tick) // đăng ký vẽ lại theo nhịp khi có việc đang chạy
+  const accs = await read($, accounts)
+  const at = await read($, quotaAt)
+  const qErr = await read($, quotaErr)
+  const busy = await read($, quotaBusy)
+  await read($, tick) // đăng ký vẽ lại theo nhịp (việc đang chạy, mỗi phút để "X' trước" tăng)
   const now = await $.clock.now()
 
   const children = (id: string) =>
@@ -189,7 +207,30 @@ export async function renderPane($: EngineInterface, e: RenderEvent) {
       <Text bold>
         CONDUCTOR <Text dimColor>· {runningCount} đang chạy · {counts.length} việc</Text>
       </Text>
-      {q && <Text dimColor wrap="truncate-end">{q}</Text>}
+      <Box flexDirection="row" flexShrink={0}>
+        <Text dimColor wrap="truncate-end">
+          {`TÀI KHOẢN · ${busy ? 'đang đọc…' : at > 0 ? `cập nhật ${Math.max(0, Math.floor((now - at) / 60_000))}' trước` : 'chưa đọc'} `}
+        </Text>
+        <Button key="quota-refresh" plain onPress={quotaOpts.onRefresh}>
+          <Text color="suggestion">↻</Text>
+        </Button>
+      </Box>
+      {accs.map(a => {
+        const over = (a.h5 ?? 0) >= quotaOpts.max5h || (a.d7 ?? 0) >= quotaOpts.max7d
+        const head = `TK${a.number}${a.active ? '*' : ''}`
+        const body =
+          a.status === 'ok'
+            ? `5h còn ${left(a.h5)}% · 7d còn ${left(a.d7)}%${a.h5Reset ? `  ↻${fmtReset(a.h5Reset, now)}` : ''}`
+            : a.status === 'relogin_required'
+              ? 'cần đăng nhập lại'
+              : a.status
+        return (
+          <Text key={`acc-${a.number}`} color={a.status !== 'ok' ? 'error' : over ? 'warning' : undefined} wrap="truncate-end">
+            {`${head}  ${body}`}
+          </Text>
+        )
+      })}
+      {qErr && <Text dimColor wrap="truncate-end">{`Lỗi đọc quota: ${qErr}`}</Text>}
       {main ? (
         <Box overflowX="scroll" flexDirection="column">
           {branch(main, 0)}
