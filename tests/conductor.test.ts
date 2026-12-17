@@ -1,6 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { mergeJobs } from '../hooks/journal.tsx'
+
 const TOOL = 'mcp__conductor__giao_viec'
 let lastEnv: Record<string, string>[] = []
 /** Brief (stdin) mà mỗi worker nhận, theo thứ tự spawn của fakeCswap gần nhất. */
@@ -57,23 +59,40 @@ function textOf(r: { result?: unknown; deny?: string }) {
   return r.result as string
 }
 
-test('phiên chính bị ẩn Edit/Write, subagent vẫn có', async ($, on) => {
+/** Gọi Edit/Write/Read (có thể kèm agentId) và trả `deny` nếu bị chặn. */
+const editDeny = async ($: { tool: { call: (x: never) => Promise<{ deny?: string }> } }, tool: string, agentId?: string) =>
+  (await $.tool.call({ tool, file_path: 'a.ts', old_string: 'x', new_string: 'y', content: 'x', ...(agentId ? { agentId } : {}) } as never)).deny
+
+test('phiên chính bị chặn Edit/Write (deny kèm lời nhắc giao_viec), subagent vẫn dùng được', async ($, on) => {
   mock.env(on, {})
-  on('tool.offer', () => ({ isOffered: true }))
-  const provider = { kind: 'engine' } as never
-  expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider })).isOffered).toBe(false)
-  expect((await $.tool.offer({ tool: 'Write', for: 'list', provider })).isOffered).toBe(false)
-  expect((await $.tool.offer({ tool: 'Read', for: 'list', provider })).isOffered).toBe(true)
-  expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider, agentId: 'a1', subagentType: 'conductor:coder' })).isOffered).toBe(true)
+  on('tool.call', () => ({ result: {} as never }))
+  on('tool.check', () => ({ decision: 'allow' as const }))
+  on('ui.status', () => ({ value: undefined }))
+  expect(await editDeny($, 'Edit')).toContain('giao_viec')
+  expect(await editDeny($, 'Write')).toContain('giao_viec')
+  expect(await editDeny($, 'Read')).toBeUndefined()
+  expect(await editDeny($, 'Edit', 'a1')).toBeUndefined()
+  expect((await $.tool.check({ tool: 'Edit', input: {} } as never)).decision).toBe('deny')
+  expect((await $.tool.check({ tool: 'Read', input: {} } as never)).decision).toBe('allow')
 })
 
 test('quy tắc: phiên chính nhận điều phối, subagent nhận tự đánh giá, không có Agent thì không chèn', async ($, on) => {
   mock.env(on, {})
   on('prompt.compose', () => ({ sections: [] }))
-  const ids = async (tools: string[]) => (await $.prompt.compose({ tools, model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', outputStyle: null, surfaces: [], traits: [] })).sections.map(s => s.id)
+  let sent = ''
+  on('tool.call', (_$, x) => ((sent = String((x as { prompt?: unknown }).prompt ?? '')), { result: {} as never }))
+  on('ui.status', () => ({ value: undefined }))
+  const ids = async (tools: string[], extra: Record<string, unknown> = {}) =>
+    (await $.prompt.compose({ tools, model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', outputStyle: null, surfaces: [], traits: [], ...extra } as never)).sections.map(s => s.id)
   expect(await ids(['Agent', 'Read', 'Bash'])).toEqual(['conductor:quy-tac'])
-  expect(await ids(['Agent', 'Read', 'Edit'])).toEqual(['conductor:tu-danh-gia'])
+  // Phiên chính có Edit (không còn bị ẩn) vẫn nhận quy tắc điều phối.
+  expect(await ids(['Agent', 'Read', 'Edit'])).toEqual(['conductor:quy-tac'])
+  expect(await ids(['Agent', 'Read', 'Edit'], { agentId: 'a1' })).toEqual(['conductor:tu-danh-gia'])
   expect(await ids(['Read', 'Edit'])).toEqual([])
+  // Subagent nhận SUB_RULES ở đầu prompt qua lời gọi Agent.
+  await $.tool.call({ tool: 'Agent', subagent_type: 'conductor:coder', prompt: 'làm X', description: 'd' } as never)
+  expect(sent).toContain('làm X')
+  expect(sent.indexOf('làm X')).toBeGreaterThan(0)
 })
 
 test('có sửa file thì chặn kết thúc; reviewer chạy xong thì cho kết thúc', async ($, on) => {
@@ -94,12 +113,13 @@ test('có sửa file thì chặn kết thúc; reviewer chạy xong thì cho kế
 
 test('/conductor off tắt chặn Edit và chặn kết thúc', async ($, on) => {
   mock.env(on, {})
-  on('tool.offer', () => ({ isOffered: true }))
+  on('tool.call', () => ({ result: {} as never }))
+  on('ui.status', () => ({ value: undefined }))
   on('command.run', () => ({ text: '' }))
   await $.command.run({ command: 'conductor', args: 'off' } as never)
-  expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider: { kind: 'engine' } as never })).isOffered).toBe(true)
+  expect(await editDeny($, 'Edit')).toBeUndefined()
   await $.command.run({ command: 'conductor', args: 'on' } as never)
-  expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider: { kind: 'engine' } as never })).isOffered).toBe(false)
+  expect(await editDeny($, 'Edit')).toContain('giao_viec')
 })
 
 test('giao_viec chọn tài khoản dư quota nhất (tài khoản đang dùng bị cộng phạt) và model theo mức', async ($, on) => {
@@ -111,7 +131,7 @@ test('giao_viec chọn tài khoản dư quota nhất (tài khoản đang dùng b
     '{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}',
     '{"type":"result","result":"XONG","total_cost_usd":0.12,"session_id":"s-1"}',
   ])
-  const r = await $.tool.run({ tool: TOOL, viec: 'làm X', muc: 'thuong', cho_sua: false } as never)
+  const r = await $.tool.call({ tool: TOOL, viec: 'làm X', muc: 'thuong', cho_sua: false } as never)
   const t = textOf(r)
   expect(spawned[0]?.slice(0, 7)).toEqual(['cswap', 'run', '3', '--', '-p', '--model', 'sonnet'])
   expect(spawned[0]).not.toContain('acceptEdits')
@@ -125,7 +145,7 @@ test('giao_viec cho_sua + tiep_phien truyền đúng cờ', async ($, on) => {
   mock.env(on, {})
   mock.clock(on)
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s-2"}'])
-  await $.tool.run({ tool: TOOL, viec: 'làm tiếp', muc: 'kho', cho_sua: true, tai_khoan: 2, tiep_phien: 's-old' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'làm tiếp', muc: 'kho', cho_sua: true, tai_khoan: 2, tiep_phien: 's-old' } as never)
   const argv = spawned[0] ?? []
   expect(argv.slice(0, 7)).toEqual(['cswap', 'run', '2', '--', '-p', '--model', 'opus'])
   expect(argv).toContain('acceptEdits')
@@ -136,7 +156,7 @@ test('mọi tài khoản quá ngưỡng thì không giao', async ($, on) => {
   mock.env(on, {})
   mock.clock(on)
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), [])
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
   expect(spawned.length).toBe(0)
   expect(t).toContain('Không giao được')
   expect(t).toContain('2026-12-15T20:00:00Z')
@@ -146,7 +166,7 @@ test('worker treo: ngắt sau 5 phút im lặng, trả session_id và file đã 
   mock.env(on, {})
   const clock = mock.clock(on)
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), 'hang')
-  const pending = $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: true } as never)
+  const pending = $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: true } as never)
   await clock.advance(4 * 60_000)
   await clock.advance(2 * 60_000)
   const t = textOf(await pending)
@@ -175,7 +195,7 @@ test('worker chạy lâu nhưng vẫn hoạt động (20 phút, 4 phút có outp
     yield { stream: 'stdout' as const, text: '{"type":"result","result":"XONG-DAI","session_id":"s-long"}\n' }
     return { value: { code: 0, signal: null } }
   })
-  const pending = $.tool.run({ tool: TOOL, viec: 'việc dài', muc: 'thuong', cho_sua: false } as never)
+  const pending = $.tool.call({ tool: TOOL, viec: 'việc dài', muc: 'thuong', cho_sua: false } as never)
   for (let i = 0; i < 5; i++) {
     await clock.advance(4 * 60_000)
     while (!gates.length) await clock.advance(0)
@@ -187,15 +207,13 @@ test('worker chạy lâu nhưng vẫn hoạt động (20 phút, 4 phút có outp
   expect(t).toContain('5 bước')
 })
 
-test('phiên worker (CONDUCTOR_WORKER=1): không ẩn Edit, không chặn kết thúc, nhận quy tắc tự đánh giá', async ($, on) => {
+test('phiên worker (CONDUCTOR_WORKER=1): không chặn Edit, không chặn kết thúc, nhận quy tắc tự đánh giá', async ($, on) => {
   mock.env(on, { CONDUCTOR_WORKER: '1' })
-  on('tool.offer', () => ({ isOffered: true }))
   on('tool.call', () => ({ result: {} as never }))
   on('classic.Stop', () => ({}))
   on('ui.status', () => ({ value: undefined }))
   on('prompt.compose', () => ({ sections: [] }))
-  expect((await $.tool.offer({ tool: 'Edit', for: 'list', provider: { kind: 'engine' } as never })).isOffered).toBe(true)
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y' } as never)
+  expect(await editDeny($, 'Edit')).toBeUndefined()
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
   const ids = (await $.prompt.compose({ tools: ['Agent', 'Edit'], model: 'm', promptModel: 'm', outputStyle: null, surfaces: [], traits: [] })).sections.map(x => x.id)
   expect(ids).toEqual(['conductor:tu-danh-gia'])
@@ -255,8 +273,12 @@ function treeBase(on: On, withStatus = true) {
   if (withStatus) on('ui.status', () => ({ value: undefined }))
   on('tool.call', () => ({ result: {} as never }))
   on('agent.spawn', (_$, e) => ({ model: e.subagentType.endsWith('search') ? 'claude-haiku-5-5' : 'claude-sonnet-5-5', agentId: `ag-${e.description}` }) as never)
-  on('agent.report', (_$, e) => ({ text: e.text }) as never)
+  on('turn.complete', () => ({ text: '' }))
 }
+
+/** Subagent kết thúc: lượt của nó xong (turn.complete mang agentId); 'completed' → answer, còn lại → error. */
+const finish = ($: { turn: { complete: (x: never) => Promise<unknown> } }, agentId: string, status = 'completed') =>
+  $.turn.complete({ reason: status === 'completed' ? 'answer' : 'error', answer: 'x', durationMs: 1, isAborted: false, turnId: `t-${agentId}`, agentId } as never)
 
 const spawn = ($: { agent: { spawn: (x: never) => Promise<unknown> } }, description: string, subagentType: string, parentAgentId?: string) =>
   $.agent.spawn({ description, subagentType, prompt: 'x', parentModel: 'claude-opus-5-5', tool_use_id: `tu-${description}`, ...(parentAgentId ? { parentAgentId } : {}) } as never)
@@ -267,7 +289,7 @@ test('cây: subagent dưới phiên chính, subagent cháu dưới subagent, bư
   await spawn($, 'Tim noi goi', 'conductor:search', 'ag-Sua API')
   await $.tool.call({ tool: 'Read', file_path: 'C:/repo/handler/om_order.go', agentId: 'ag-Sua API', tool_use_id: 'r1' } as never)
   await $.tool.call({ tool: 'Grep', pattern: 'OmOrder', agentId: 'ag-Tim noi goi', tool_use_id: 'g1' } as never)
-  await $.agent.report({ agentId: 'ag-Tim noi goi', subagentType: 'conductor:search', status: 'completed', text: 'ok', provider: { plugin: 'conductor', tier: 'user' } } as never)
+  await finish($, 'ag-Tim noi goi')
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
@@ -331,7 +353,7 @@ test('cây: giao_viec tạo nút CLI có model, tài khoản và từng bước 
     '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true}]}}',
     '{"type":"result","result":"XONG","total_cost_usd":0.05,"session_id":"s-9"}',
   ])
-  await $.tool.run({ tool: TOOL, viec: 'Sửa trang chủ\nchi tiết...', muc: 'thuong', cho_sua: true, tool_use_id: 'tu-cli' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'Sửa trang chủ\nchi tiết...', muc: 'thuong', cho_sua: true, tool_use_id: 'tu-cli' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /✓ CLI · sonnet@TK3/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Sửa trang chủ$/ })).toBeDefined()
@@ -346,7 +368,7 @@ test('cây: giao_viec tạo nút CLI có model, tài khoản và từng bước 
 test('cấu hình: model theo mức và ngưỡng quota lấy từ userConfig', { options: { modelThuong: 'claude-sonnet-5-5', max5h: 30 } }, async ($, on) => {
   treeBase(on, false)
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 40, d7: 10 }, { h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'thuong', cho_sua: false } as never)
+  await $.tool.call({ tool: TOOL, viec: 'x', muc: 'thuong', cho_sua: false } as never)
   // TK3 40% vượt ngưỡng 30% → chọn TK2; model lấy từ cấu hình.
   expect(spawned[0]?.slice(0, 7)).toEqual(['cswap', 'run', '2', '--', '-p', '--model', 'claude-sonnet-5-5'])
 })
@@ -355,14 +377,23 @@ test('cấu hình: model theo mức và ngưỡng quota lấy từ userConfig', 
 
 const T0 = Date.parse('2026-12-15T10:00:00Z')
 
-/** Giả lập cswap có đếm số lần `list` và có thể báo lỗi. */
+/**
+ * Giả lập cswap có đếm và có thể báo lỗi. `reads`: số lần `cswap list --json` (lần đọc số liệu);
+ * `refreshes`: số lần `cswap list` không --json (nút ↻ làm mới cache cswap); `calls`: thứ tự các lời gọi.
+ */
 function countingCswap(on: On, list: string) {
-  const state = { reads: 0, fail: false, exitCode: 0, list }
+  const state = { reads: 0, refreshes: 0, calls: [] as string[], fail: false, exitCode: 0, list }
   mock.store(on, takeStore())
   on('ui.status', () => ({ value: undefined }))
   on('command.run', () => ({ text: '' }))
   on('process.run', async (_$, e) => {
     if (e.argv[0] !== 'cswap') return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    const isJson = e.argv.includes('--json')
+    state.calls.push(isJson ? 'json' : 'list')
+    if (!isJson) {
+      state.refreshes++
+      return { value: { exitCode: 0, stdout: 'bảng tài khoản', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     state.reads++
     if (state.fail) return { value: { exitCode: 1, stdout: '', stderr: 'cswap hỏng', isStdoutTruncated: false, isStderrTruncated: false } }
     return { value: { exitCode: state.exitCode, stdout: state.list, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -429,10 +460,13 @@ test('nút ↻ ép đọc ngay dù còn trong TTL', async ($, on) => {
   await status($)
   expect(st.reads).toBe(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(st.refreshes).toBe(0) // đọc không ép: không chạy `cswap list`
   await clock.advance(61_000) // ↻ ép tối đa một lần mỗi 60 giây
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(st.reads).toBe(2)
+  expect(st.refreshes).toBe(1) // ↻: đúng một `cswap list` làm mới cache…
+  expect(st.calls.slice(-2)).toEqual(['list', 'json']) // …chạy ngay trước `--json`
   await ui.unmount()
 })
 
@@ -447,9 +481,12 @@ test('ép đọc khi lần đọc không ép đang bị TTL bỏ qua: cswap vẫ
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await clock.advance(61_000) // hẹn giờ phút gọi đọc không ép (còn trong TTL → bỏ qua)
   expect(st.reads).toBe(1)
+  expect(st.refreshes).toBe(0) // session.start và nhịp mỗi phút không chạy `cswap list`
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(st.reads).toBe(2)
+  expect(st.refreshes).toBe(1)
+  expect(st.calls.slice(-2)).toEqual(['list', 'json'])
   await ui.unmount()
 })
 
@@ -487,7 +524,7 @@ test('session.start lần hai huỷ hẹn giờ cũ: mỗi phút chỉ một l�
 test('thẻ CLI có email thì tiêu đề không còn @TK, kèm dòng mờ email của tài khoản worker', async ($, on) => {
   treeBase(on, false)
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 2, tool_use_id: 'tu-e' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 2, tool_use_id: 'tu-e' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^✓ CLI · haiku$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /@TK/ })).toBeUndefined()
@@ -529,7 +566,7 @@ test('giao_viec: tài khoản "ưu tiên" được chọn trước dù dùng nhi
   presetStore = { priority: { '3': 'uu-tien' } }
   // TK3 dùng 70% (dưới ngưỡng 85%), TK2 chỉ dùng 34% → không ưu tiên thì chọn TK2.
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 70, d7: 20 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
   expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3'])
   expect(t).toContain('tài khoản 3: ưu tiên')
 })
@@ -539,7 +576,7 @@ test('giao_viec: ưu tiên nhưng quá ngưỡng thì rơi xuống tài khoản 
   mock.clock(on)
   presetStore = { priority: { '3': 'uu-tien' } }
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
   expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '2'])
   expect(t).toContain('tài khoản 2 (a@example.com): thường · ít dùng nhất')
   expect(t).toContain('đang đăng nhập bị cộng 15')
@@ -551,7 +588,7 @@ test('giao_viec: tài khoản ưu tiên còn dưới ngưỡng thì lý do khôn
   mock.clock(on)
   presetStore = { priority: { '3': 'uu-tien' } }
   fakeCswap(on, ACCOUNTS({ h5: 70, d7: 20 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
   expect(t).not.toContain('đã quá ngưỡng')
 })
 
@@ -572,7 +609,7 @@ test('giao_viec: tài khoản "không dùng" không bao giờ được chọn d�
   presetStore = { priority: { '3': 'khong-dung' } }
   // TK3 ít dùng nhất (10%) nhưng bị loại → chọn TK2.
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
+  await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
   expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '2'])
 })
 
@@ -581,7 +618,7 @@ test('giao_viec: mọi tài khoản dùng được đều "không dùng" → Kh�
   mock.clock(on)
   presetStore = { priority: { '2': 'khong-dung', '3': 'khong-dung' } }
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [])
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
   expect(spawned.length).toBe(0)
   expect(t).toContain('Không giao được')
   expect(t).toContain('không dùng')
@@ -592,7 +629,7 @@ test('giao_viec: chỉ định tai_khoan thì bỏ qua mức ưu tiên', async (
   mock.clock(on)
   presetStore = { priority: { '3': 'khong-dung' } }
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 3 } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 3 } as never))
   expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3'])
   expect(t).toContain('chỉ định tài khoản 3')
   expect(t).toContain('(đang đặt không dùng, vẫn giao vì chỉ định)')
@@ -820,7 +857,7 @@ test('bản mới nạp lần đầu mà cswap 429: giữ số liệu cũ nên g
   await startSession($)
   await clock.settle()
   expect(st.reads).toBe(1) // đã đọc lại một lần, gặp 429
-  const r = await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
+  const r = await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
   expect(textOf(r)).toContain('OK')
   expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3']) // số của bản chung (TK3 ít dùng) còn dùng được
   expect(st.reads).toBe(1)
@@ -875,15 +912,19 @@ test('nút ↻: tối đa một lần mỗi 60 giây; đang lùi thì không đ�
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(st.reads).toBe(1) // vừa đọc chưa tới 60 giây
+  expect(st.refreshes).toBe(0) // bị chặn 60 giây: cũng không chạy `cswap list`
   expect(toasts.some(t => /chưa tới 60 giây/.test(t))).toBe(true)
   await clock.advance(61_000)
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(st.reads).toBe(2)
+  expect(st.refreshes).toBe(1)
+  expect(st.calls.slice(-2)).toEqual(['list', 'json'])
   await ui.press({ key: 'quota-refresh' }) // bấm dồn: bỏ qua
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(st.reads).toBe(2)
+  expect(st.refreshes).toBe(1)
   // Đang lùi vì 429: bấm ↻ không đọc, toast giờ thử lại.
   st.list = RATE_LIMITED()
   await clock.advance(61_000)
@@ -894,6 +935,7 @@ test('nút ↻: tối đa một lần mỗi 60 giây; đang lùi thì không đ�
   await ui.press({ key: 'quota-refresh' })
   await clock.settle()
   expect(st.reads).toBe(3)
+  expect(st.refreshes).toBe(2) // đang lùi: không đọc, cũng không chạy `cswap list`
   expect(toasts.some(t => /Quota đang bị giới hạn, thử lại sau 17:0\d/.test(t))).toBe(true)
   await ui.unmount()
 })
@@ -915,7 +957,7 @@ test('giao_viec không ép đọc: bản chung còn mới thì không gọi cswa
   mock.clock(on, { now: T0 })
   presetStore = sharedQuota()
   const { st, spawned } = countingWorker(on, ACCOUNTS({ h5: 90, d7: 90 }))
-  const r = await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
+  const r = await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
   expect(textOf(r)).toContain('OK')
   expect(st.reads).toBe(0)
   expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3']) // TK3 ít dùng nhất theo bản chung
@@ -926,14 +968,14 @@ test('giao_viec: bản chung quá TTL thì đọc một lần; đang lùi vì 42
   const clock = mock.clock(on, { now: T0 })
   presetStore = sharedQuota({ at: T0 - 30 * 60_000, tryAt: T0 - 30 * 60_000 })
   const { st, spawned } = countingWorker(on, ACCOUNTS({ h5: 10, d7: 10 }))
-  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
+  await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never)
   expect(st.reads).toBe(1)
   st.list = RATE_LIMITED()
   await clock.advance(60_000 * 20)
-  await $.tool.run({ tool: TOOL, viec: 'y', muc: 'nhe', cho_sua: false } as never) // quá TTL: đọc, gặp 429
+  await $.tool.call({ tool: TOOL, viec: 'y', muc: 'nhe', cho_sua: false } as never) // quá TTL: đọc, gặp 429
   expect(st.reads).toBe(2)
-  await $.tool.run({ tool: TOOL, viec: 'z', muc: 'nhe', cho_sua: false } as never) // đang lùi: không đọc, vẫn giao được
-  await $.tool.run({ tool: TOOL, viec: 'w', muc: 'nhe', cho_sua: false } as never)
+  await $.tool.call({ tool: TOOL, viec: 'z', muc: 'nhe', cho_sua: false } as never) // đang lùi: không đọc, vẫn giao được
+  await $.tool.call({ tool: TOOL, viec: 'w', muc: 'nhe', cho_sua: false } as never)
   expect(st.reads).toBe(2)
   expect(spawned.length).toBe(4)
 })
@@ -972,7 +1014,7 @@ function stubConv(on: On) {
  * Tool ẩn việc 'bo-qua' và chỉ trả tối đa 20 việc mới nhất.
  */
 async function listed($: { tool: { run: (x: never) => Promise<{ result?: unknown; deny?: string }> } }) {
-  const text = textOf(await $.tool.run({ tool: TOOL_LIST, tat_ca_thu_muc: true } as never))
+  const text = textOf(await $.tool.call({ tool: TOOL_LIST, tat_ca_thu_muc: true } as never))
   const items = text
     .split(/\n(?=- \[)/)
     .filter(b => b.startsWith('- ['))
@@ -986,12 +1028,22 @@ async function listed($: { tool: { run: (x: never) => Promise<{ result?: unknown
   return { text, items }
 }
 
+test('gộp nhật ký: phiên khác revive việc A trong lúc phiên này sửa việc B thì A giữ nguyên bản revive', async () => {
+  const base = [JOB({ id: 'a', state: 'ok', endedAt: T0 - 1000 }), JOB({ id: 'b', state: 'run', beatAt: T0 - 5000 })] as never[]
+  const next = [base[0], { ...(base[1] as object), beatAt: T0 }] as never[] // phiên này chỉ sửa B
+  const latest = [JOB({ id: 'a', state: 'run', beatAt: T0 }), base[1]] as never[] // phiên khác revive A
+  const merged = mergeJobs(base, next, latest) as unknown as Array<{ id: string; state: string; beatAt: number; endedAt?: number }>
+  expect(merged.find(j => j.id === 'a')?.state).toBe('run')
+  expect(merged.find(j => j.id === 'a')?.endedAt).toBeUndefined()
+  expect(merged.find(j => j.id === 'b')?.beatAt).toBe(T0)
+})
+
 test('nhật ký: ghi việc kèm workerSession ngay sau dòng init, trước khi worker xong', async ($, on) => {
   mock.env(on, {})
   const clock = mock.clock(on, { now: T0 })
   stubConv(on)
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), 'hang') // phát dòng init (s-hang) rồi treo
-  const pending = $.tool.run({ tool: TOOL, viec: 'Sửa trang chủ\nchi tiết', muc: 'thuong', cho_sua: true } as never)
+  const pending = $.tool.call({ tool: TOOL, viec: 'Sửa trang chủ\nchi tiết', muc: 'thuong', cho_sua: true } as never)
   await clock.advance(1000)
   // Worker đã phát dòng init rồi treo: chưa xong mà nhật ký phải có session_id.
   const mid = (await listed($)).items
@@ -1113,7 +1165,11 @@ test('pane: việc đã xong hiện trong danh sách thu gọn (mặc định đ
   await ui.press({ key: 'history-toggle' })
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: /✓ Việc xong · sonnet · 2 phút trước/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /✗ Việc lỗi · sonnet · 3 giờ trước/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /✗ Việc lỗi · sonnet · lỗi · 3 giờ trước/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /Việc lỗi/ }))?.props.color).toBe('error')
+  await ui.press({ key: 'history-hide-h2' }) // × ẩn khỏi pane, nhật ký giữ nguyên
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /Việc lỗi/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /Việc ở thư mục khác/ })).toBeUndefined()
   await ui.unmount()
 })
@@ -1131,7 +1187,7 @@ test('viec_da_giao: liệt kê việc của thư mục hiện tại, mới nhấ
   }
   mock.store(on, takeStore())
   stubConv(on)
-  const t = textOf(await $.tool.run({ tool: TOOL_LIST } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL_LIST } as never))
   expect(t).toContain('Việc A')
   expect(t.indexOf('Việc A')).toBeLessThan(t.indexOf('Việc B'))
   expect(t).toContain('[gián đoạn]')
@@ -1141,10 +1197,10 @@ test('viec_da_giao: liệt kê việc của thư mục hiện tại, mới nhấ
   expect(t).toContain('KẾT QUẢ B')
   expect(t).not.toContain('Việc C')
   expect(t).not.toContain('Việc D')
-  const onlyBroken = textOf(await $.tool.run({ tool: TOOL_LIST, chi_gian_doan: true } as never))
+  const onlyBroken = textOf(await $.tool.call({ tool: TOOL_LIST, chi_gian_doan: true } as never))
   expect(onlyBroken).toContain('Việc A')
   expect(onlyBroken).not.toContain('Việc B')
-  const all = textOf(await $.tool.run({ tool: TOOL_LIST, tat_ca_thu_muc: true } as never))
+  const all = textOf(await $.tool.call({ tool: TOOL_LIST, tat_ca_thu_muc: true } as never))
   expect(all).toContain('Việc C khác thư mục')
 })
 
@@ -1158,7 +1214,7 @@ test('giao_viec với tiep_phien cập nhật việc cũ (tìm theo workerSessio
     '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"src/a.ts"}}]}}',
     '{"type":"result","result":"XONG","total_cost_usd":0.1,"session_id":"s-new"}',
   ])
-  await $.tool.run({ tool: TOOL, viec: 'Làm tiếp việc đang dở', muc: 'thuong', cho_sua: true, tai_khoan: 2, tiep_phien: 's-old' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'Làm tiếp việc đang dở', muc: 'thuong', cho_sua: true, tai_khoan: 2, tiep_phien: 's-old' } as never)
   const { items } = await listed($)
   expect(items.length).toBe(1) // không có dòng mới
   expect(items[0]?.state).toBe('xong')
@@ -1180,7 +1236,7 @@ test('nhật ký bỏ việc quá 30 ngày ở lần ghi kế tiếp, việc cò
     ],
   }
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  await $.tool.run({ tool: TOOL, viec: 'việc mới', muc: 'nhe', cho_sua: false } as never)
+  await $.tool.call({ tool: TOOL, viec: 'việc mới', muc: 'nhe', cho_sua: false } as never)
   const titles = (await listed($)).items.map(i => i.title)
   expect(titles).toEqual(['việc mới', 'Việc gần đây'])
 })
@@ -1203,7 +1259,7 @@ test('việc còn chạy bị đánh dấu gián đoạn (thoát giả) → nh�
   const clock = liveSetup(on)
   await startSession($)
   await clock.settle()
-  const pending = $.tool.run({ tool: TOOL, viec: 'Việc sống', muc: 'nhe', cho_sua: false } as never)
+  const pending = $.tool.call({ tool: TOOL, viec: 'Việc sống', muc: 'nhe', cho_sua: false } as never)
   await clock.advance(1000)
   expect((await listed($)).items[0]?.state).toBe('đang chạy')
   await $.session.end(END('prompt_input_exit')) // thoát thật: đánh dấu ngay
@@ -1218,7 +1274,7 @@ test("session.end lý do 'clear' / 'resume' không đánh dấu gián đoạn", 
   const clock = liveSetup(on)
   await startSession($)
   await clock.settle()
-  const pending = $.tool.run({ tool: TOOL, viec: 'Việc sống', muc: 'nhe', cho_sua: false } as never)
+  const pending = $.tool.call({ tool: TOOL, viec: 'Việc sống', muc: 'nhe', cho_sua: false } as never)
   await clock.advance(1000)
   await $.session.end(END('clear'))
   expect((await listed($)).items[0]?.state).toBe('đang chạy')
@@ -1252,7 +1308,7 @@ test('giao_viec tiep_phien: từ chối khi đang có worker khác chạy (nhị
   stubConv(on)
   presetStore = { jobs: [JOB({ id: 'busy', title: 'Việc đang chạy', state: 'run', beatAt: T0 - 10_000, workerSession: 'sess-busy' })] }
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"sess-busy"}'])
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-busy' } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-busy' } as never))
   expect(t).toContain('không mở trùng')
   expect(t).toContain('sess-busy')
   expect(spawned.length).toBe(0)
@@ -1264,7 +1320,7 @@ test('giao_viec tiep_phien: việc do cú bấm ▶ giữ chỗ (resumeSentAt = 
   stubConv(on)
   presetStore = { jobs: [JOB({ id: 'held', title: 'Việc giữ chỗ', state: 'run', beatAt: T0 - 5000, resumeSentAt: T0 - 5000, workerSession: 'sess-held' })] }
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"sess-held"}'])
-  await $.tool.run({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-held' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-held' } as never)
   expect(spawned.length).toBe(1)
   const { items } = await listed($)
   expect(items.length).toBe(1)
@@ -1278,7 +1334,7 @@ test('hai giao_viec song song cùng tiep_phien: chỉ một worker chạy, lời
   stubConv(on)
   presetStore = { jobs: [JOB({ id: 'p', title: 'Việc song song', workerSession: 'sess-p' })] }
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"sess-p"}'])
-  const call = () => $.tool.run({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-p' } as never)
+  const call = () => $.tool.call({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-p' } as never)
   const [a, b] = await Promise.all([call(), call()])
   const texts = [textOf(a), textOf(b)]
   expect(spawned.length).toBe(1)
@@ -1293,11 +1349,11 @@ test('giao_viec tiep_phien khi chính module này đang chạy việc đó (dù 
   const clock = liveSetup(on)
   await startSession($)
   await clock.settle()
-  const pending = $.tool.run({ tool: TOOL, viec: 'Việc sống', muc: 'nhe', cho_sua: false } as never)
+  const pending = $.tool.call({ tool: TOOL, viec: 'Việc sống', muc: 'nhe', cho_sua: false } as never)
   await clock.advance(1000) // worker phát init (s-hang) rồi treo
   await $.session.end(END('prompt_input_exit')) // việc thành 'gián đoạn' nhưng vẫn đang chạy ở đây
   expect((await listed($)).items[0]?.state).toBe('gián đoạn')
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 's-hang' } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 's-hang' } as never))
   expect(t).toContain('không mở trùng')
   expect(t).toContain('s-hang')
   await clock.advance(6 * 60_000)
@@ -1310,7 +1366,7 @@ test('giao_viec thoát sớm sau khi giữ chỗ (không có tài khoản): vi�
   stubConv(on)
   presetStore = { jobs: [JOB({ id: 'r', title: 'Việc nhả chỗ', workerSession: 'sess-r' })] }
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), []) // mọi tài khoản quá ngưỡng
-  const t = textOf(await $.tool.run({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-r' } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-r' } as never))
   expect(t).toContain('Không giao được')
   expect(spawned.length).toBe(0)
   expect((await listed($)).items[0]?.state).toBe('gián đoạn')
@@ -1341,7 +1397,7 @@ test('worker lỗi (spawn chạy rồi thoát mã 1): việc là lỗi, viec_da_
     yield { stream: 'stderr' as const, text: 'cswap hỏng\n' }
     return { value: { code: 1, signal: null } }
   })
-  await $.tool.run({ tool: TOOL, viec: 'Việc worker lỗi', muc: 'nhe', cho_sua: false } as never)
+  await $.tool.call({ tool: TOOL, viec: 'Việc worker lỗi', muc: 'nhe', cho_sua: false } as never)
   const { items } = await listed($)
   expect(items.length).toBe(1)
   expect(items[0]?.state).toBe('lỗi')
@@ -1482,7 +1538,7 @@ test('ẩn mail: dòng email của thẻ CLI thành TK{n}, tiêu đề vẫn kh�
   const clock = mock.clock(on)
   on('tool.call', () => ({ result: {} as never }))
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), ['{"type":"result","result":"OK","session_id":"s"}'])
-  await $.tool.run({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 2, tool_use_id: 'tu-e' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false, tai_khoan: 2, tool_use_id: 'tu-e' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'toggle-email' })
   await clock.settle()
@@ -1500,8 +1556,8 @@ const OKLINE = (r: string) => `{"type":"result","result":"${r}","session_id":"s"
 test('giao_viec loai=review: luôn chỉ đọc (kể cả cho_sua=true), brief có lời dặn review, muc mặc định = mức lần sửa gần nhất, thẻ ghi "CLI review"', async ($, on) => {
   treeBase(on, false)
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
-  await $.tool.run({ tool: TOOL, viec: 'Sửa API', muc: 'kho', cho_sua: true, tool_use_id: 'tu-w' } as never)
-  const t = textOf(await $.tool.run({ tool: TOOL, loai: 'review', viec: 'Vừa sửa API om-order', cho_sua: true, tool_use_id: 'tu-r' } as never))
+  await $.tool.call({ tool: TOOL, viec: 'Sửa API', muc: 'kho', cho_sua: true, tool_use_id: 'tu-w' } as never)
+  const t = textOf(await $.tool.call({ tool: TOOL, loai: 'review', viec: 'Vừa sửa API om-order', cho_sua: true, tool_use_id: 'tu-r' } as never))
   const argv = spawned[1] ?? []
   expect(argv.slice(5, 7)).toEqual(['--model', 'opus']) // theo mức 'kho' của lần sửa trước
   expect(argv).not.toContain('acceptEdits')
@@ -1521,8 +1577,8 @@ test('giao_viec loai=review: luôn chỉ đọc (kể cả cho_sua=true), brief 
 test('giao_viec loai=review chưa có lần sửa nào: mặc định sonnet; muc truyền vào thì theo muc', async ($, on) => {
   treeBase(on, false)
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
-  await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
-  await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm', muc: 'nhe' } as never)
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm', muc: 'nhe' } as never)
   expect(spawned[0]?.slice(5, 7)).toEqual(['--model', 'sonnet'])
   expect(spawned[1]?.slice(5, 7)).toEqual(['--model', 'haiku'])
 })
@@ -1530,8 +1586,8 @@ test('giao_viec loai=review chưa có lần sửa nào: mặc định sonnet; mu
 test('giao_viec loai=tra-cuu mặc định haiku, y-kien mặc định opus, cả hai chỉ đọc; không truyền muc / cho_sua vẫn hợp lệ', async ($, on) => {
   treeBase(on, false)
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
-  await $.tool.run({ tool: TOOL, loai: 'tra-cuu', viec: 'Tìm nơi gọi OmOrder', cho_sua: true } as never)
-  await $.tool.run({ tool: TOOL, loai: 'y-kien', viec: 'Nên chọn A hay B?' } as never)
+  await $.tool.call({ tool: TOOL, loai: 'tra-cuu', viec: 'Tìm nơi gọi OmOrder', cho_sua: true } as never)
+  await $.tool.call({ tool: TOOL, loai: 'y-kien', viec: 'Nên chọn A hay B?' } as never)
   expect(spawned[0]?.slice(5, 7)).toEqual(['--model', 'haiku'])
   expect(spawned[1]?.slice(5, 7)).toEqual(['--model', 'opus'])
   expect(spawned[0]).not.toContain('acceptEdits')
@@ -1539,7 +1595,7 @@ test('giao_viec loai=tra-cuu mặc định haiku, y-kien mặc định opus, c�
   expect(lastInputs[0]).toContain('Tìm nơi gọi OmOrder')
   expect(lastInputs[0]).toContain('CHỈ ĐỌC')
   // loai='lam' không truyền muc: thuong (sonnet), chỉ đọc khi không cho_sua.
-  await $.tool.run({ tool: TOOL, viec: 'x' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'x' } as never)
   expect(spawned[2]?.slice(5, 7)).toEqual(['--model', 'sonnet'])
   expect(spawned[2]).not.toContain('acceptEdits')
 })
@@ -1550,7 +1606,7 @@ test('review thành công xoá "chưa review" (cho kết thúc, không nhắc); 
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
   await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain("loai='review'")
-  await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
 })
 
@@ -1583,7 +1639,7 @@ async function workerEdits(
   treeBase(on, false)
   on('classic.Stop', () => ({}))
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('xong')], git)
-  await $.tool.run({ tool: TOOL, viec: 'sửa', muc: 'nhe', cho_sua: true } as never)
+  await $.tool.call({ tool: TOOL, viec: 'sửa', muc: 'nhe', cho_sua: true } as never)
   return (await $.classic.Stop({ stop_hook_active: false })).block
 }
 
@@ -1639,7 +1695,7 @@ test('giao_viec cho_sua: git status lỗi → vẫn dirty (mặc định an toà
   treeBase(on, false)
   on('classic.Stop', () => ({}))
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('xong')], { stdout: '', exitCode: 128 })
-  await $.tool.run({ tool: TOOL, viec: 'sửa', muc: 'nhe', cho_sua: true } as never)
+  await $.tool.call({ tool: TOOL, viec: 'sửa', muc: 'nhe', cho_sua: true } as never)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
 })
 
@@ -1648,7 +1704,7 @@ test('review không giao được (mọi tài khoản quá ngưỡng): vẫn ch�
   on('classic.Stop', () => ({}))
   fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), [])
   await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
-  const t = textOf(await $.tool.run({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never))
   expect(t).toContain('Không giao được')
   expect(t).toContain('hỏi người dùng')
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
@@ -1822,7 +1878,7 @@ test('reload-plugins lỗi sau cập nhật: nút thật key "reload"; bấm g�
 /** Cho một worker treo chạy trong phiên (atom `running` = 1). */
 async function startHangingWorker($: { tool: { run: (x: never) => Promise<unknown> } }, seen: { spawned: number }, clock: { advance: (ms: number) => Promise<unknown> }) {
   // Worker treo suốt test; lời gọi bị huỷ lúc dọn môi trường thì không được thành rejection không ai xử lý.
-  void $.tool.run({ tool: TOOL, viec: 'việc dài', muc: 'nhe', cho_sua: false } as never).catch(() => undefined)
+  void $.tool.call({ tool: TOOL, viec: 'việc dài', muc: 'nhe', cho_sua: false } as never).catch(() => undefined)
   for (let i = 0; i < 20 && !seen.spawned; i++) await clock.advance(0)
   for (let i = 0; i < 5; i++) await clock.advance(0) // để running tăng xong
   expect(seen.spawned).toBe(1)
@@ -1982,7 +2038,7 @@ test('tiep_phien của việc review không truyền loai: vẫn chỉ đọc (k
   stubConv(on)
   presetStore = { jobs: [JOB({ id: 'rv', title: 'Review diff', loai: 'review', choSua: false, workerSession: 's-rv' })] }
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
-  await $.tool.run({ tool: TOOL, viec: 'Làm tiếp', cho_sua: true, tai_khoan: 2, tiep_phien: 's-rv' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'Làm tiếp', cho_sua: true, tai_khoan: 2, tiep_phien: 's-rv' } as never)
   expect(spawned.length).toBe(1)
   expect(spawned[0]).not.toContain('acceptEdits')
   expect(spawned[0]?.slice(-2)).toEqual(['--resume', 's-rv'])
@@ -1995,7 +2051,7 @@ test('viec_da_giao: dòng làm tiếp của việc review có loai=review', asyn
   presetStore = { jobs: [JOB({ id: 'rv', loai: 'review', workerSession: 's-rv' })] }
   mock.store(on, takeStore())
   stubConv(on)
-  const t = textOf(await $.tool.run({ tool: TOOL_LIST } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL_LIST } as never))
   expect(t).toContain('tiep_phien="s-rv"')
   expect(t).toContain('loai=review')
 })
@@ -2031,27 +2087,39 @@ const TOOL_ASK = 'mcp__conductor__cho_tra_loi'
 const TODO = (content: string, s: 'pending' | 'in_progress' | 'completed', activeForm?: string) => ({ content, status: s, activeForm: activeForm ?? content })
 
 /** Cây mẫu: Cha (xong) có con Con (đang chạy); Xong (xong); Loi (lỗi); Chay (đang chạy). */
-async function doneTree($: Parameters<typeof spawn>[0] & { agent: { report: (x: never) => Promise<unknown> } }) {
+async function doneTree($: Parameters<typeof spawn>[0] & Parameters<typeof finish>[0]) {
   await spawn($, 'Cha', 'conductor:coder')
   await spawn($, 'Con', 'conductor:search', 'ag-Cha')
   await spawn($, 'Xong', 'conductor:search')
   await spawn($, 'Loi', 'conductor:search')
   await spawn($, 'Chay', 'conductor:search')
-  const report = (id: string, st: string) => $.agent.report({ agentId: `ag-${id}`, subagentType: 'conductor:search', status: st, text: 'x', provider: { plugin: 'conductor', tier: 'user' } } as never)
+  const report = (id: string, st: string) => finish($, `ag-${id}`, st)
   await report('Cha', 'completed')
   await report('Xong', 'completed')
   await report('Loi', 'failed')
 }
 
-test('pane: 🧹 Dọn việc xong bỏ nút xong, giữ main / chạy / lỗi và nhánh cha của nút giữ lại', async ($, on) => {
+test('pane: 🧹 Dọn bỏ nút xong và nút lỗi / bị ngắt, giữ main / chạy và nhánh cha của nút đang chạy', async ($, on) => {
   treeBase(on)
   await doneTree($)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ key: 'clear-done' }))?.type).toBe('Button')
   expect(await ui.find({ type: 'Text', text: /^Xong$/ })).toBeDefined()
   await ui.press({ key: 'clear-done' })
-  expect(await ui.find({ type: 'Text', text: /^Xong$/ })).toBeUndefined()
-  for (const keep of [/^Cha$/, /^Con$/, /^Loi$/, /^Chay$/, /Điều phối/]) expect(await ui.find({ type: 'Text', text: keep })).toBeDefined()
+  for (const gone of [/^Xong$/, /^Loi$/]) expect(await ui.find({ type: 'Text', text: gone })).toBeUndefined()
+  for (const keep of [/^Cha$/, /^Con$/, /^Chay$/, /Điều phối/]) expect(await ui.find({ type: 'Text', text: keep })).toBeDefined()
+  await ui.unmount()
+})
+
+test('pane: nút lỗi hiện nhãn "lỗi" màu đỏ, bấm × xoá riêng nút đó; nút đang chạy không có ×', async ($, on) => {
+  treeBase(on)
+  await doneTree($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^✗ conductor:search · .* · lỗi$/ }))?.props.color).toBe('error')
+  expect(await ui.find({ key: 'remove-ag-Chay' })).toBeUndefined()
+  await ui.press({ key: 'remove-ag-Loi' })
+  expect(await ui.find({ type: 'Text', text: /^Loi$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Xong$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -2063,14 +2131,14 @@ test('/conductor don: dọn như nút, báo số việc; nhật ký việc (viec
   on('command.run', () => ({ text: '' }))
   await doneTree($)
   const r = (await $.command.run({ command: 'conductor', args: 'don' } as never)) as { text: string }
-  expect(r.text).toContain('Đã dọn 1 việc')
+  expect(r.text).toContain('Đã dọn 2 nút')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^Xong$/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /^Cha$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Loi$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Loi$/ })).toBeUndefined()
   await ui.unmount()
   expect((await listed($)).items.map(i => i.title)).toEqual(['Việc cũ đã xong'])
-  expect(((await $.command.run({ command: 'conductor', args: 'don' } as never)) as { text: string }).text).toContain('Không có việc xong')
+  expect(((await $.command.run({ command: 'conductor', args: 'don' } as never)) as { text: string }).text).toContain('Không có việc đã kết thúc')
 })
 
 test('TodoWrite của phiên chính cập nhật VIỆC CHỜ: đang làm (claude) trước, chờ sau, dòng đã xong mờ; header đếm đang làm + chờ', async ($, on) => {
@@ -2120,7 +2188,7 @@ test('TodoWrite của worker (CONDUCTOR_WORKER=1) không đổi VIỆC CHỜ', a
 
 test('cho_tra_loi: thêm câu hỏi (id q1, q2), đóng theo id hoặc theo nguyên văn, xoá hết; bỏ câu trùng', async ($, on) => {
   treeBase(on)
-  const ask = async (a: Record<string, unknown>) => textOf(await $.tool.run({ tool: TOOL_ASK, ...a } as never))
+  const ask = async (a: Record<string, unknown>) => textOf(await $.tool.call({ tool: TOOL_ASK, ...a } as never))
   let t = await ask({ them: ['Dùng Postgres hay MySQL?', '  Deploy lên đâu? ', ''] })
   expect(t).toContain('(2)')
   expect(t).toContain('q1: Dùng Postgres hay MySQL?')
@@ -2140,7 +2208,7 @@ test('cho_tra_loi: thêm câu hỏi (id q1, q2), đóng theo id hoặc theo nguy
 
 test('cho_tra_loi: đóng q3 rồi thêm câu mới thì được q4, không dùng lại q3', async ($, on) => {
   treeBase(on)
-  const ask = async (a: Record<string, unknown>) => textOf(await $.tool.run({ tool: TOOL_ASK, ...a } as never))
+  const ask = async (a: Record<string, unknown>) => textOf(await $.tool.call({ tool: TOOL_ASK, ...a } as never))
   await ask({ them: ['A?', 'B?', 'C?'] })
   let t = await ask({ xong: ['q3'] })
   expect(t).not.toContain('q3:')
@@ -2152,14 +2220,14 @@ test('cho_tra_loi: đóng q3 rồi thêm câu mới thì được q4, không dù
 test('cho_tra_loi: xong theo nguyên văn khớp cả câu dài hơn 200 ký tự (cùng chuẩn hoá với them)', async ($, on) => {
   treeBase(on)
   const long = `Câu hỏi rất dài ${'x'.repeat(260)}?`
-  await $.tool.run({ tool: TOOL_ASK, them: [long] } as never)
-  const t = textOf(await $.tool.run({ tool: TOOL_ASK, xong: [`  ${long.toUpperCase()} `] } as never))
+  await $.tool.call({ tool: TOOL_ASK, them: [long] } as never)
+  const t = textOf(await $.tool.call({ tool: TOOL_ASK, xong: [`  ${long.toUpperCase()} `] } as never))
   expect(t).toContain('Không còn câu hỏi')
 })
 
 test('cho_tra_loi: quá 20 câu thì bỏ câu cũ nhất và nói rõ trong kết quả', async ($, on) => {
   treeBase(on)
-  const t = textOf(await $.tool.run({ tool: TOOL_ASK, them: Array.from({ length: 22 }, (_, i) => `Câu ${i + 1}?`) } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL_ASK, them: Array.from({ length: 22 }, (_, i) => `Câu ${i + 1}?`) } as never))
   expect(t).toContain('Đã bỏ 2 câu cũ nhất vì quá 20 câu')
   expect(t).toContain('(20)')
   expect(t).not.toContain('q1:')
@@ -2180,7 +2248,7 @@ test('TodoWrite xong hết thì danh sách bị xoá, khối VIỆC CHỜ biến
 
 test('cho_tra_loi từ subagent bị từ chối, không ghi câu hỏi', async ($, on) => {
   treeBase(on)
-  const t = textOf(await $.tool.run({ tool: TOOL_ASK, them: ['Câu của subagent?'], agentId: 'ag-x' } as never))
+  const t = textOf(await $.tool.call({ tool: TOOL_ASK, them: ['Câu của subagent?'], agentId: 'ag-x' } as never))
   expect(t).toContain('Chỉ phiên điều phối')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /Câu của subagent/ })).toBeUndefined()
@@ -2189,7 +2257,7 @@ test('cho_tra_loi từ subagent bị từ chối, không ghi câu hỏi', async 
 
 test('pane: câu hỏi chờ hiện "? …" (vàng) kèm nút ✓; bấm ✓ bỏ đúng câu đó', async ($, on) => {
   treeBase(on)
-  await $.tool.run({ tool: TOOL_ASK, them: ['Câu A?', 'Câu B?'] } as never)
+  await $.tool.call({ tool: TOOL_ASK, them: ['Câu A?', 'Câu B?'] } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^▾ VIỆC CHỜ · 2$/ })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /^\? Câu A\?$/ }))?.props.color).toBe('warning')
@@ -2204,7 +2272,7 @@ test('pane: câu hỏi chờ hiện "? …" (vàng) kèm nút ✓; bấm ✓ b�
 
 test('VIỆC CHỜ: bấm pending-toggle thu gọn / mở (mặc định mở)', async ($, on) => {
   treeBase(on)
-  await $.tool.run({ tool: TOOL_ASK, them: ['Câu A?'] } as never)
+  await $.tool.call({ tool: TOOL_ASK, them: ['Câu A?'] } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^\? Câu A\?$/ })).toBeDefined()
   await ui.press({ key: 'pending-toggle' })
@@ -2224,7 +2292,7 @@ test('VIỆC CHỜ: header = đang làm + chờ + câu hỏi + việc gián đo�
   stubConv(on)
   await status($)
   await $.tool.call({ tool: 'TodoWrite', todos: [TODO('A', 'in_progress'), TODO('B', 'pending'), TODO('C', 'completed')] } as never)
-  await $.tool.run({ tool: TOOL_ASK, them: ['Hỏi 1?', 'Hỏi 2?'] } as never)
+  await $.tool.call({ tool: TOOL_ASK, them: ['Hỏi 1?', 'Hỏi 2?'] } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^▾ VIỆC CHỜ · 5$/ })).toBeDefined() // 1 + 1 + 2 câu hỏi + 1 gián đoạn
   expect(await ui.find({ type: 'Text', text: /^⚠ 1 việc gián đoạn — xem bên trên$/ })).toBeDefined()

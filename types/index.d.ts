@@ -128,6 +128,8 @@ export type ConductorJob = {
   endedAt?: number
   /** Lúc người dùng bấm "▶ làm tiếp" (cờ chống mở trùng worker); giao_viec làm tiếp thì xoá. */
   resumeSentAt?: number
+  /** Người dùng bấm × ở pane: ẩn khỏi pane nhưng vẫn giữ trong nhật ký (viec_da_giao) để làm tiếp bằng session_id. */
+  hidden?: boolean
   stepCount: number
   /** ≤ 5 nhãn bước gần nhất. */
   lastSteps: string[]

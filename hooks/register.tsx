@@ -2,8 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
 import type { ConductorJob, ConductorNode, ConductorQuestion, ConductorTodo, JobKind, PrioLevel, PrioMap, QuotaAccount } from '../types'
-import { BEAT_MS, KIND_LABEL, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob } from './journal.tsx'
-import { PANE, addNode, addStep, clearDone, endNode, endStep, ensureMain, fmtHm, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
+import { BEAT_MS, KIND_LABEL, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob, withTimeout } from './journal.tsx'
+import { PANE, addNode, addStep, clearDone, endNode, endStep, ensureMain, failIfRunning, fmtHm, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
 
 type Api = EngineInterface
 
@@ -204,7 +204,9 @@ function pickAccount(accounts: Account[], forced?: number, prio: PrioMap = {}): 
   }
 }
 
-async function readAccounts($: Api): Promise<Account[]> {
+async function readAccounts($: Api, fresh = false): Promise<Account[]> {
+  // Nút ↻: chạy `cswap list` (dạng bảng, lệnh người dùng vẫn chạy tay để làm mới) trước, kết quả bỏ; `--json` đọc ngay sau đó lấy số liệu vừa làm mới.
+  if (fresh) await $.process.run(['cswap', 'list'], { timeoutMs: 60_000 }).catch(() => undefined)
   const list = await $.process.run(['cswap', 'list', '--json'], { timeoutMs: 60_000 })
   // cswap có thể in thêm dòng thông báo và thoát mã khác 0 mà vẫn có JSON: chỉ cần khối JSON đọc được.
   // Khối JSON: từ dòng đầu tiên bắt đầu bằng '{' đến '}' cuối cùng.
@@ -252,8 +254,8 @@ async function readAccounts($: Api): Promise<Account[]> {
 // nên plugin thêm một lớp: một bản đọc chung, một khoá chung (mỗi lúc chỉ một phiên gọi), lùi theo cấp số nhân khi lỗi / 429.
 
 const QUOTA_KEY = 'quotaCache'
-/** Khoá đọc: quá hạn này (phiên chết giữa chừng) thì phiên khác được đọc. Lớn hơn timeout của `cswap list` (60 giây). */
-const LOCK_MS = 90_000
+/** Khoá đọc: quá hạn này (phiên chết giữa chừng) thì phiên khác được đọc. Lớn hơn hai lần chạy `cswap list` của nút ↻ (2 × 60 giây). */
+const LOCK_MS = 130_000
 /** Nút ↻ chỉ ép đọc tối đa một lần mỗi chừng này (tính từ lần thử gần nhất của bất kỳ phiên nào). */
 const FORCE_GAP_MS = 60_000
 const BACKOFF_BASE_MS = 5 * 60_000
@@ -298,32 +300,39 @@ function parseQuota(raw: unknown): QuotaCache {
 }
 
 /** Dự phòng khi `$.store` không dùng được: chỉ chia sẻ trong module này (không có khoá giữa các phiên). */
-let memQuota: { cache: QuotaCache; version: number } = { cache: EMPTY_QUOTA, version: 0 }
+let memQuota: QuotaCache = EMPTY_QUOTA
 
-async function loadQuota($: Api): Promise<{ cache: QuotaCache; version: number }> {
+async function loadQuota($: Api): Promise<{ cache: QuotaCache }> {
   try {
-    const held = await $.store.get(QUOTA_KEY, { isVersioned: true })
-    return { cache: parseQuota(held?.value), version: typeof held?.version === 'number' ? held.version : 0 }
+    return { cache: parseQuota(await $.store.get(QUOTA_KEY)) }
   } catch {
-    return memQuota
+    return { cache: memQuota }
   }
 }
 
-/** Đọc – sửa – ghi có điều kiện theo version (tối đa 5 lần). `change` trả undefined = không ghi. Trả bản đã ghi, hoặc undefined. */
-async function mutateQuota($: Api, change: (c: QuotaCache) => QuotaCache | undefined): Promise<QuotaCache | undefined> {
-  for (let i = 0; i < 5; i++) {
-    const held = await loadQuota($)
-    const next = change(held.cache)
-    if (!next) return undefined
-    try {
-      const res = await $.store.set(QUOTA_KEY, next, { ifVersion: held.version })
-      if (!res || res.isSet !== false) return next
-    } catch {
-      memQuota = { cache: next, version: memQuota.version + 1 }
-      return next
-    }
+/**
+ * Đọc – sửa – ghi. `$.store` của 2.1.325 chỉ có get/set thường (không còn version / ifVersion), nên khoá đọc giữa các phiên
+ * là best-effort: hai phiên cùng giành trong khoảng hở get→set có thể cùng đọc cswap một lần.
+ * `change` trả undefined = không ghi. Trả bản đã ghi, hoặc undefined.
+ */
+function mutateQuota($: Api, change: (c: QuotaCache) => QuotaCache | undefined): Promise<QuotaCache | undefined> {
+  // Xếp hàng trong module: hai lần đọc – sửa – ghi của cùng module không xen nhau (thay cho ifVersion đã bỏ).
+  const run = quotaQueue.then(() => withTimeout(mutateQuotaNow($, change)))
+  quotaQueue = run.catch(() => undefined)
+  return run
+}
+
+let quotaQueue: Promise<unknown> = Promise.resolve()
+
+async function mutateQuotaNow($: Api, change: (c: QuotaCache) => QuotaCache | undefined): Promise<QuotaCache | undefined> {
+  const next = change((await loadQuota($)).cache)
+  if (!next) return undefined
+  try {
+    await $.store.set(QUOTA_KEY, next)
+  } catch {
+    memQuota = next
   }
-  return undefined
+  return next
 }
 
 /** Đưa bản đọc chung vào atom để pane vẽ (pane các phiên khác theo kịp ở nhịp mỗi phút). Chưa đọc lần nào thì không đè. */
@@ -364,11 +373,10 @@ async function resetQuotaOnNewVersion($: Api): Promise<void> {
   try {
     const cur = versionOf(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`))
     if (!cur) return
-    const held = await $.store.get(QUOTA_VER_KEY, { isVersioned: true })
-    const stored = typeof held?.value === 'string' ? semverOf(held.value) : ''
+    const held = await $.store.get(QUOTA_VER_KEY)
+    const stored = typeof held === 'string' ? semverOf(held) : ''
     if (stored && !isNewer(cur, stored)) return // cùng bản hoặc cũ hơn bản đã ghi: hai bản chạy song song không xoá qua lại
-    const res = await $.store.set(QUOTA_VER_KEY, cur, { ifVersion: typeof held?.version === 'number' ? held.version : 0 })
-    if (res && res.isSet === false) return // phiên khác vừa xử lý
+    await $.store.set(QUOTA_VER_KEY, cur)
     // Giữ accounts (giao_viec vẫn có số để dùng khi cswap đang 429 / phiên khác giữ khoá); chỉ bỏ lùi / lỗi và đặt at=0 để đọc lại.
     // Gắn usageAt (từ `at` cũ) cho hàng chưa có, vì at về 0 thì không còn mốc để tính tuổi số liệu.
     await mutateQuota($, c => ({ ...c, accounts: c.accounts.map(a => (a.usageAt === undefined && a.hasUsage ? { ...a, usageAt: c.at } : a)), at: 0, backoffUntil: 0, failCount: 0, tryAt: 0, err: '' }))
@@ -380,13 +388,13 @@ async function resetQuotaOnNewVersion($: Api): Promise<void> {
 /** Lần chạy cswap đang diễn ra trong module này: hai lần đọc không bao giờ chạy cswap cùng lúc. Giá trị: lỗi ('' nếu không lỗi). */
 let reading: Promise<string> | undefined
 
-async function doRead($: Api, now: number): Promise<string> {
+async function doRead($: Api, now: number, fresh = false): Promise<string> {
   await update($, quotaBusy, () => true)
   try {
     let list: Account[] | undefined
     let err = ''
     try {
-      list = await readAccounts($)
+      list = await readAccounts($, fresh)
     } catch (e) {
       err = String(e).slice(0, 200)
     }
@@ -460,7 +468,7 @@ async function refreshAccounts($: Api, force = false): Promise<string> {
     }
     const run = (async () => {
       try {
-        return await doRead($, now)
+        return await doRead($, now, force)
       } finally {
         reading = undefined
       }
@@ -677,6 +685,8 @@ let interruptedHere = 0
  */
 async function syncJobs($: Api, opts: { cwd?: string; notify?: boolean } = {}): Promise<void> {
   try {
+    // Nút worker CLI còn 'run' mà module này không chạy tiến trình nào cho nó (mồ côi sau reload / tiến trình chết) → bị ngắt.
+    await quiet(markStaleNodes($, liveNodes))
     const wrote = await mutateJobs($, (jobs, now) => {
       let changed = false
       const out = jobs.map((j): ConductorJob => {
@@ -979,6 +989,24 @@ async function isWorker($: Api): Promise<boolean> {
   return (await $.env.get('CONDUCTOR_WORKER')) === '1'
 }
 
+/** Đầu prompt của mọi subagent: quy tắc tự đánh giá, thay cho quy tắc điều phối mà system prompt có thể mang theo. */
+const SUB_PREFIX = `${SUB_RULES}\n(Bạn là subagent: bỏ qua quy tắc "Điều phối – thực thi" nếu có trong system prompt; được tự sửa file.)\n\n---\n\n`
+
+/** Lời gọi Agent với SUB_RULES ở đầu `prompt`; đã có thì giữ nguyên. */
+function withSubRules<T extends { tool: string }>(e: T): T {
+  const prompt = (e as { prompt?: unknown }).prompt
+  if (typeof prompt !== 'string' || prompt.startsWith(SUB_PREFIX)) return e
+  return { ...e, prompt: SUB_PREFIX + prompt }
+}
+
+const EDIT_DENY =`[${P}] Phiên điều phối không tự sửa file. Giao việc bằng tool ${TOOL} (cho_sua=true). Người dùng có thể tắt bằng /conductor off.`
+
+/** Phiên chính (không agentId, không phải worker, conductor đang bật) gọi tool sửa file → chặn. */
+async function blocksEdit($: Api, tool: string, agentId?: string): Promise<boolean> {
+  if (agentId || !EDIT_TOOLS.has(tool) || (await isWorker($))) return false
+  return await read($, enabled)
+}
+
 export const register: Register = (on, options) => {
   CFG = readCfg(options)
 
@@ -1098,22 +1126,18 @@ export const register: Register = (on, options) => {
     return res
   })
 
-  // Subagent xong / lỗi / bị dừng.
-  on('agent.report', async ($, e, next) => {
-    const res = await next(e)
-    if (!(await isWorker($))) await quiet(endNode($, e.agentId, e.status === 'completed' ? 'ok' : 'err'))
-    return res
-  })
 
   // Mỗi lần gọi tool: một bước của nút đang chạy nó (phiên chính hoặc subagent);
   // đồng thời theo dõi review: có sửa file → chưa review; reviewer chạy xong → đã review.
   on('tool.call', async ($, e, next) => {
     if (await isWorker($)) return next(e)
     if (e.tool === 'Agent' || e.tool === TOOL_FULL) {
-      const res = await next(e)
+      // Subagent: chèn SUB_RULES vào đầu prompt (system prompt không phân biệt được phiên chính / subagent).
+      const sent = e.tool === 'Agent' && (await read($, enabled)) ? withSubRules(e) : e
+      const res = await next(sent)
       const failed = res.deny !== undefined || !!res.isError
       if (e.tool === 'Agent') {
-        // Agent xong mà không có agent.report (vd bị từ chối): đóng nút theo lời gọi.
+        // Agent xong mà subagent chưa có turn.complete (vd bị từ chối): đóng nút theo lời gọi.
         const n = e.tool_use_id ? await nodeByToolUse($, e.tool_use_id).catch(() => undefined) : undefined
         if (n && n.state === 'run') await quiet(endNode($, n.id, failed ? 'err' : 'ok'))
         if (!failed && /reviewer$/.test(String((e as { subagent_type?: unknown }).subagent_type ?? ''))) await markReviewed($)
@@ -1183,25 +1207,31 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // Quy tắc luôn có trong system prompt. Phiên chính (đã bị ẩn Edit): điều phối.
-  // Subagent có cả Agent lẫn Edit: tự đánh giá, việc còn lớn thì chia tiếp.
+  // Quy tắc trong system prompt. PromptComposeInput của 2.1.325 không có agentId hay trait nào phân biệt subagent,
+  // và Edit không còn bị ẩn, nên không nhận ra phiên chính qua danh sách tool được nữa:
+  // - worker (CONDUCTOR_WORKER=1): tự đánh giá (SUB_RULES);
+  // - còn lại, có Agent: điều phối (MAIN_RULES). Subagent nhận SUB_RULES ở đầu prompt qua lời gọi Agent (hook tool.call ở trên).
   on('prompt.compose', async ($, e, next) => {
     const res = await next(e)
     if (!(await read($, enabled)) || !e.tools.includes('Agent')) return res
-    const isMain = !e.tools.some(t => EDIT_TOOLS.has(t))
-    const section = isMain
-      ? { id: `${P}:quy-tac`, text: MAIN_RULES, scope: 'session' as const }
-      : { id: `${P}:tu-danh-gia`, text: SUB_RULES, scope: 'session' as const }
+    // Nhận diện subagent: agentId nếu event có; không thì trait/scope 'subagent'; bất đắc dĩ: worker CLI.
+    const ev = e as { agentId?: unknown; traits?: unknown; scope?: unknown }
+    const traits = Array.isArray(ev.traits) ? ev.traits.map(String) : []
+    const isSub = !!ev.agentId || traits.some(t => /subagent/i.test(t)) || ev.scope === 'subagent' || (await isWorker($))
+    const section = isSub
+      ? { id: `${P}:tu-danh-gia`, text: SUB_RULES, scope: 'session' as const }
+      : { id: `${P}:quy-tac`, text: MAIN_RULES, scope: 'session' as const }
     return { sections: [...res.sections, section] }
   })
 
-  // Ẩn Edit/Write khỏi phiên chính; subagent vẫn có.
-  on('tool.offer', async ($, e, next) => {
-    if (await isWorker($)) return next(e)
-    if (e.agentId || !EDIT_TOOLS.has(e.tool)) return next(e)
-    if (!(await read($, enabled))) return next(e)
-    return { isOffered: false }
+  // Chặn Edit/Write/NotebookEdit ở phiên chính (API 2.1.325 không còn cách ẩn tool khỏi danh sách); subagent vẫn dùng được.
+  on('tool.check', async ($, e, next) => {
+    if (!(await blocksEdit($, e.tool, e.agentId))) return next(e)
+    return { decision: 'deny' as const, reason: EDIT_DENY }
   })
+  on('tool.call', { tool: 'Edit' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId)) ? { deny: EDIT_DENY } : next(e)))
+  on('tool.call', { tool: 'Write' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId)) ? { deny: EDIT_DENY } : next(e)))
+  on('tool.call', { tool: 'NotebookEdit' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId)) ? { deny: EDIT_DENY } : next(e)))
 
   // Phiên chính không được lách bằng Bash để ghi / sửa file: giao bằng giao_viec.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
@@ -1228,10 +1258,20 @@ export const register: Register = (on, options) => {
     return res
   })
 
-  // Hết lượt của phiên chính mà còn code chưa review: tự xếp một lượt nhắc (tối đa MAX_NUDGES lần mỗi lần sửa).
+  // Một hook turn.complete duy nhất (engine không cho đăng ký hai lần không matcher):
+  // - có agentId: subagent xong / lỗi / bị dừng (thay agent.report đã bỏ ở 2.1.325) → đóng nút theo lý do kết thúc lượt;
+  // - không có: hết lượt của phiên chính mà còn code chưa review → tự xếp một lượt nhắc (tối đa MAX_NUDGES lần mỗi lần sửa).
   on('turn.complete', async ($, e, next) => {
     const res = await next(e)
-    if (e.agentId || e.reason !== 'answer' || (await isWorker($))) return res
+    if (await isWorker($)) return res
+    if (e.agentId) {
+      // Chỉ lượt cuối mới đóng nút: answer → ok, aborted → hang, error → err; reason khác (lượt giữa) thì giữ.
+      const ev = e as { reason?: unknown; isAborted?: unknown }
+      const end = ev.isAborted === true || ev.reason === 'aborted' ? 'hang' : ev.reason === 'answer' ? 'ok' : ev.reason === 'error' ? 'err' : undefined
+      if (end) await quiet(endNode($, e.agentId, end))
+      return res
+    }
+    if (e.reason !== 'answer') return res
     if (!(await read($, enabled)) || !(await read($, dirty))) {
       nudges = 0
       return res
@@ -1252,7 +1292,7 @@ export const register: Register = (on, options) => {
   })
 
   // Tool giao việc qua cswap.
-  on('tool.run', { tool: TOOL_FULL }, async ($, e) => {
+  on('tool.call', { tool: TOOL_FULL }, async ($, e) => {
     const input = e as unknown as { viec: string; loai?: string; muc?: string; cho_sua?: boolean; tai_khoan?: number; tiep_phien?: string }
     const text = (t: string) => ({ result: t })
 
@@ -1422,6 +1462,8 @@ export const register: Register = (on, options) => {
     } finally {
       // Gỡ khỏi `running` trước mọi await: nếu journal bên dưới ném lỗi thì `running` vẫn không bị kẹt.
       if (countedJobs.delete(jobId)) await quiet(update($, running, () => countedJobs.size))
+      // Đánh "lỗi" khi nút còn trong liveNodes, để markStaleNodes không đổi nó thành "bị ngắt".
+      await quiet(failIfRunning($, nodeId)) // ném lỗi giữa chừng (spawn, store…): nút cây không được kẹt ở "đang chạy"
       liveNodes.delete(nodeId)
       liveJobs.delete(jobId)
       // Ném lỗi trước khi ghi trạng thái cuối (spawn, clock, store…): đóng việc là 'err' thay vì để kẹt ở 'run'.
@@ -1439,7 +1481,7 @@ export const register: Register = (on, options) => {
   })
 
   // Tool liệt kê việc đã giao (nhật ký $.store 'jobs'): sau khi mở lại / reload, hoặc khi người dùng hỏi đã làm gì.
-  on('tool.run', { tool: TOOL_LIST_FULL }, async ($, e) => {
+  on('tool.call', { tool: TOOL_LIST_FULL }, async ($, e) => {
     const input = e as unknown as { chi_gian_doan?: boolean; tat_ca_thu_muc?: boolean }
     const cwd = String((await $.session.cwd().catch(() => '')) ?? '')
     const now = await $.clock.now()
@@ -1452,7 +1494,7 @@ export const register: Register = (on, options) => {
   })
 
   // Câu hỏi chờ người dùng: thêm / đóng / xoá hết; trả danh sách câu còn mở kèm id.
-  on('tool.run', { tool: TOOL_ASK_FULL }, async ($, e) => {
+  on('tool.call', { tool: TOOL_ASK_FULL }, async ($, e) => {
     if (e.agentId) return { result: `Chỉ phiên điều phối dùng ${TOOL_ASK}.` }
     const input = e as unknown as { them?: unknown; xong?: unknown; xoa_het?: unknown }
     // Cùng một cách chuẩn hoá cho `them` và `xong`: gộp khoảng trắng, cắt 200 ký tự, bỏ khoảng trắng đầu / cuối.
@@ -1499,8 +1541,10 @@ export const register: Register = (on, options) => {
       return { text: 'Đã xoá cây điều phối.' }
     }
     if (arg === 'don') {
-      const n = await clearDone($)
-      return { text: n ? `Đã dọn ${n} việc xong khỏi cây (giữ việc đang chạy / lỗi / treo và nhánh cha của chúng).` : 'Không có việc xong nào để dọn.' }
+      const r = await clearDone($)
+      const errText = r.storeErr ? ` Không ẩn được việc trong VIỆC TRƯỚC ĐÓ (lỗi store: ${r.storeErr}).` : ''
+      if (!r.removed && !r.hidden) return { text: `Không có việc đã kết thúc nào để dọn.${errText}` }
+      return { text: `Đã dọn ${r.removed} nút khỏi cây, ẩn ${r.hidden} việc khỏi VIỆC TRƯỚC ĐÓ (xong / lỗi / bị ngắt); giữ việc đang chạy và nhánh cha của chúng. Nhật ký viec_da_giao vẫn giữ để làm tiếp.${errText}` }
     }
     if (arg === 'update') {
       await checkUpdate($)

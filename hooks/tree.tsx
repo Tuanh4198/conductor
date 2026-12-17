@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Hook } from 'claude-code'
 
 import type { ConductorJob, ConductorNode, ConductorQuestion, ConductorStep, ConductorTodo, PrioLevel, PrioMap, QuotaAccount } from '../types'
-import { KIND_LABEL, fmtAgo, jobEnd, readJobs, sameDir } from './journal.tsx'
+import { KIND_LABEL, fmtAgo, jobEnd, mutateJobs, readJobs, sameDir, withTimeout } from './journal.tsx'
 
 type RenderEvent = Parameters<Hook<'ui.render'>>[1]
 
@@ -64,24 +64,28 @@ export async function readPrio($: EngineInterface): Promise<PrioMap> {
 
 /**
  * Bấm nút: thường → ưu tiên → không dùng → thường. Ghi store rồi vẽ lại pane (store không tự báo vẽ lại).
- * Ghi có điều kiện theo version (hai cú bấm nhanh, hay hai phiên chung store, không đè mất nhau): ghi trượt thì đọc lại và thử lại, tối đa 5 lần.
+ * Đọc – sửa – ghi thường (`$.store` 2.1.325 không còn ghi có điều kiện theo version).
  * Pane của các phiên khác cập nhật ở nhịp tick kế tiếp (~1 phút).
  */
-export async function cyclePrio($: EngineInterface, n: number): Promise<void> {
-  for (let i = 0; i < 5; i++) {
-    const held = await $.store.get(PRIO_KEY, { isVersioned: true })
-    const map = parsePrio(held?.value)
-    const next = PRIO_NEXT[map[n] ?? 'thuong']
-    if (next === 'thuong') delete map[n]
-    else map[n] = next
-    if (typeof held?.version !== 'number') {
-      await $.store.set(PRIO_KEY, map) // không có version: ghi thường
-      break
-    }
-    const res = await $.store.set(PRIO_KEY, map, { ifVersion: held.version })
-    if (!res || res.isSet !== false) break // ghi trượt (isSet false) mới đọc lại thử tiếp
-  }
+export function cyclePrio($: EngineInterface, n: number): Promise<void> {
+  return inStoreQueue(() => cyclePrioNow($, n))
+}
+
+async function cyclePrioNow($: EngineInterface, n: number): Promise<void> {
+  const map = parsePrio(await $.store.get(PRIO_KEY))
+  const next = PRIO_NEXT[map[n] ?? 'thuong']
+  const { [n]: _old, ...rest } = map
+  await $.store.set(PRIO_KEY, next === 'thuong' ? rest : { ...rest, [n]: next })
   await update($, tick, c => c + 1)
+}
+
+/** Hàng đợi tuần tự cho đọc – sửa – ghi `$.store` của pane: hai cú bấm liên tiếp không xen nhau (thay cho ifVersion đã bỏ). */
+let storeQueue: Promise<unknown> = Promise.resolve()
+
+function inStoreQueue<T>(work: () => Promise<T>): Promise<T> {
+  const run = storeQueue.then(() => withTimeout(work()))
+  storeQueue = run.catch(() => undefined)
+  return run
 }
 
 /**
@@ -126,17 +130,76 @@ export async function markStaleNodes($: EngineInterface, alive: ReadonlySet<stri
   }, { lasts: 'transcript' })
 }
 
+/** Nút CLI còn 'run' mà module này không chạy tiến trình nào cho nó (lỗi ném giữa chừng) → 'err'. Đã kết thúc thì giữ nguyên. */
+export async function failIfRunning($: EngineInterface, id: string): Promise<void> {
+  const now = await $.clock.now()
+  await update($, tree, t => {
+    const n = t[id]
+    if (!n || n.state !== 'run') return t
+    return { ...t, [id]: { ...n, state: 'err' as const, endedAt: now, steps: n.steps.map(s => (s.state === 'run' ? { ...s, state: 'err' as const } : s)) } }
+  }, { lasts: 'transcript' })
+}
+
+/** Xoá riêng một nút đã kết thúc (bấm ×). Nút đang chạy và nút gốc không xoá; con của nó được nối lên cha. Nhật ký việc không đụng. */
+export async function removeNode($: EngineInterface, id: string): Promise<void> {
+  await update($, tree, t => {
+    const n = t[id]
+    if (!n || n.id === 'main' || n.state === 'run') return t
+    const out: Record<string, ConductorNode> = {}
+    for (const [k, v] of Object.entries(t)) if (k !== id) out[k] = v.parent === id ? { ...v, parent: n.parent } : v
+    return out
+  }, { lasts: 'transcript' })
+  await update($, expanded, c => c.filter(x => x !== id), { lasts: 'transcript' })
+}
+
 /**
- * Dọn các nút đã xong ('ok') khỏi cây. Giữ nút gốc, nút đang chạy / lỗi / treo, và mọi tổ tiên của các nút giữ lại (không mồ côi).
- * Nhật ký việc (VIỆC TRƯỚC ĐÓ) không đụng. Trả số nút đã bỏ.
+ * Ẩn việc đã kết thúc (xong / lỗi / bị ngắt) của thư mục hiện tại khỏi pane; vẫn còn trong nhật ký (viec_da_giao) để làm tiếp.
+ * Trả số việc đã ẩn. Lỗi store thì ném (nơi gọi báo người dùng), pane vẫn được vẽ lại.
  */
-export async function clearDone($: EngineInterface): Promise<number> {
+export async function hideJobs($: EngineInterface, only?: string): Promise<number> {
+  const cwd = await $.session.cwd().catch(() => '')
+  let hidden = 0
+  try {
+    await mutateJobs($, jobs => {
+      hidden = 0
+      const out = jobs.map(j => {
+        if (j.hidden || !(j.state === 'ok' || j.state === 'err' || j.state === 'hang') || (only ? j.id !== only : !sameDir(j.cwd, cwd))) return j
+        hidden++
+        return { ...j, hidden: true }
+      })
+      return hidden ? out : undefined
+    })
+  } finally {
+    await update($, tick, c => c + 1)
+  }
+  return hidden
+}
+
+/** Kết quả dọn: số nút cây đã bỏ, số việc đã ẩn, và lỗi store nếu không ẩn được việc. */
+export interface ClearResult {
+  removed: number
+  hidden: number
+  storeErr?: string
+}
+
+/**
+ * Dọn các nút đã kết thúc (xong / lỗi / bị ngắt) khỏi cây. Giữ nút gốc, nút đang chạy và mọi tổ tiên của nút giữ lại (không mồ côi).
+ * Việc kết thúc trong VIỆC TRƯỚC ĐÓ chỉ bị ẩn khỏi pane (nhật ký giữ nguyên). Store lỗi thì cây vẫn dọn, lỗi trả trong `storeErr`.
+ */
+export async function clearDone($: EngineInterface): Promise<ClearResult> {
   let removed = 0
   let removedIds: string[] = []
+  let hidden = 0
+  let storeErr: string | undefined
+  try {
+    hidden = await hideJobs($)
+  } catch (err) {
+    storeErr = String(err).slice(0, 200)
+  }
   await update($, tree, t => {
     const keep = new Set<string>(['main'])
     for (const n of Object.values(t)) {
-      if (n.state === 'ok') continue
+      if (n.state !== 'run') continue
       // Giữ nút và cả chuỗi cha (chặn vòng lặp cha – con bằng tập đã thấy).
       for (let cur: ConductorNode | undefined = n; cur && !keep.has(cur.id); cur = t[cur.parent]) keep.add(cur.id)
     }
@@ -148,7 +211,7 @@ export async function clearDone($: EngineInterface): Promise<number> {
   }, { lasts: 'transcript' })
   // Nút đã bỏ không còn để mở / đóng: dọn khỏi danh sách thẻ đang mở.
   if (removedIds.length) await update($, expanded, c => c.filter(id => !removedIds.includes(id)), { lasts: 'transcript' })
-  return removed
+  return storeErr === undefined ? { removed, hidden } : { removed, hidden, storeErr }
 }
 
 /** Bảo đảm có nút gốc (phiên điều phối). */
@@ -184,8 +247,13 @@ export async function patchNode($: EngineInterface, id: string, p: Partial<Condu
 }
 
 export async function endNode($: EngineInterface, id: string, state: ConductorNode['state'], cost?: number): Promise<void> {
+  // Chỉ nút còn 'run' mới đổi trạng thái: nút đã kết thúc không bị lần báo sau ghi đè.
   const now = await $.clock.now()
-  await patchNode($, id, cost === undefined ? { state, endedAt: now } : { state, endedAt: now, cost })
+  const p = cost === undefined ? { state, endedAt: now } : { state, endedAt: now, cost }
+  await update($, tree, t => {
+    const n = t[id]
+    return n && n.state === 'run' ? { ...t, [id]: { ...n, ...p } } : t
+  }, { lasts: 'transcript' })
 }
 
 /** Tìm nút sinh ra từ một lời gọi tool (Agent / giao_viec). */
@@ -272,21 +340,16 @@ export async function readHideEmail($: EngineInterface): Promise<boolean> {
 }
 
 /**
- * Bấm 👁: đảo ẩn / hiện email. Ghi có điều kiện theo version như `cyclePrio` (hai cú bấm nhanh hay hai phiên chung store không đè mất nhau):
- * ghi trượt thì đọc lại và đảo lại từ giá trị mới, tối đa 5 lần. Xong tăng `tick` để pane vẽ lại ngay (store không tự báo vẽ lại).
+ * Bấm 👁: đảo ẩn / hiện email (đọc rồi ghi thường; `$.store` 2.1.325 không còn ghi theo version).
+ * Xong tăng `tick` để pane vẽ lại ngay (store không tự báo vẽ lại).
  */
-export async function toggleHideEmail($: EngineInterface): Promise<void> {
+export function toggleHideEmail($: EngineInterface): Promise<void> {
+  return inStoreQueue(() => toggleHideEmailNow($))
+}
+
+async function toggleHideEmailNow($: EngineInterface): Promise<void> {
   try {
-    for (let i = 0; i < 5; i++) {
-      const held = await $.store.get(HIDE_EMAIL_KEY, { isVersioned: true })
-      const next = held?.value !== true
-      if (typeof held?.version !== 'number') {
-        await $.store.set(HIDE_EMAIL_KEY, next) // không có version: ghi thường
-        break
-      }
-      const res = await $.store.set(HIDE_EMAIL_KEY, next, { ifVersion: held.version })
-      if (!res || res.isSet !== false) break // ghi trượt (isSet false) mới đọc lại thử tiếp
-    }
+    await $.store.set(HIDE_EMAIL_KEY, (await $.store.get(HIDE_EMAIL_KEY)) !== true)
   } catch {
     /* store lỗi: giữ nguyên lựa chọn cũ */
   }
@@ -294,7 +357,9 @@ export async function toggleHideEmail($: EngineInterface): Promise<void> {
 }
 
 const ICON: Record<string, string> = { run: '●', ok: '✓', err: '✗', hang: '⚠' }
-const COLOR: Record<string, string> = { run: 'claude', ok: 'success', err: 'error', hang: 'warning' }
+const COLOR: Record<string, string> = { run: 'claude', ok: 'success', err: 'error', hang: 'error' }
+/** Nhãn trạng thái kết thúc không phải 'xong' (hiện cạnh tiêu đề thẻ). */
+const END_LABEL: Record<string, string> = { err: 'lỗi', hang: 'bị ngắt' }
 
 /** Vẽ pane: cây ngang trái → phải, mỗi nút là một thẻ có các bước bên trong. */
 /** Mã trong atom `expanded` cho biết danh sách việc đã xong ở khối VIỆC TRƯỚC ĐÓ đang mở (mặc định thu gọn). */
@@ -302,9 +367,6 @@ const HISTORY_OPEN = '~history'
 const MAX_HISTORY = 5
 /** Số dòng việc (đang làm + chờ) tối đa hiện trong khối VIỆC CHỜ. */
 const MAX_TODO_LINES = 8
-/** Cột tên và cột huy hiệu "đang đăng nhập" của bảng tài khoản (ô chữ). */
-const ACC_NAME_W = 26
-const ACC_BADGE_W = 16
 
 export async function renderPane(
   $: EngineInterface,
@@ -330,7 +392,7 @@ export async function renderPane(
   const now = await $.clock.now()
   // Việc trước đó của thư mục hiện tại (nhật ký ở $.store, không tự báo vẽ lại: ghi xong thì tăng `tick`).
   const cwd = await $.session.cwd().catch(() => '')
-  const mine = (await readJobs($)).filter(j => sameDir(j.cwd, cwd))
+  const mine = (await readJobs($)).filter(j => sameDir(j.cwd, cwd) && !j.hidden)
   const broken = mine.filter(j => j.state === 'gian-doan').sort((a, b) => b.startedAt - a.startedAt)
   const history = mine
     .filter(j => j.state === 'ok' || j.state === 'err' || j.state === 'hang')
@@ -362,6 +424,11 @@ export async function renderPane(
   const collapseAll = () => update($, expanded, () => [], { lasts: 'transcript' })
   const togglePending = () => update($, pendingClosed, c => !c, { lasts: 'transcript' })
   const doneQuestion = (id: string) => update($, questions, q => q.filter(x => x.id !== id), { lasts: 'transcript' })
+  /** Chép nguyên văn câu hỏi vào clipboard của surface vừa bấm; báo nhỏ bằng toast. */
+  const copyQuestion = async (text: string, surface: typeof e.surface) => {
+    const r = await $.ui.copy({ text, surface }).catch(() => ({ isCopied: false as const }))
+    await $.ui.toast(r.isCopied ? 'đã copy' : 'không copy được')
+  }
 
   /** Email của tài khoản worker CLI, nếu có trong dữ liệu quota. */
   const cliEmail = (n: ConductorNode) => (n.kind === 'cli' && n.account !== undefined ? accs.find(a => a.number === n.account)?.email : undefined)
@@ -392,6 +459,7 @@ export async function renderPane(
       <Box key={`card-${n.id}`} flexDirection="column" borderStyle="round" borderColor={COLOR[n.state]} paddingX={1} width={depth >= 2 ? 30 : 36} flexShrink={0}>
         <Text bold color={COLOR[n.state]} wrap="truncate-end">
           {ICON[n.state]} {who}
+          {END_LABEL[n.state] ? ` · ${END_LABEL[n.state]}` : ''}
         </Text>
         {n.kind !== 'main' && <Text wrap="truncate-end">{n.title}</Text>}
         {subLine(n) && <Text dimColor wrap="truncate-end">{subLine(n)}</Text>}
@@ -405,6 +473,11 @@ export async function renderPane(
             </Text>
           ))}
         {open && n.stepCount > SHOWN_STEPS && <Text dimColor>… {n.stepCount - SHOWN_STEPS} bước trước</Text>}
+        {n.kind !== 'main' && n.state !== 'run' && (
+          <Button key={`remove-${n.id}`} plain onPress={() => void removeNode($, n.id)}>
+            <Text dimColor>× xoá</Text>
+          </Button>
+        )}
         {n.kind === 'subagent' && (
           <Button key={`view-${n.id}`} plain onPress={() => $.ui.view({ agentId: n.id })}>
             <Text color="suggestion">↗ xem transcript</Text>
@@ -432,22 +505,22 @@ export async function renderPane(
     // trong cột đủ rộng (+1 ô) và không bọc dòng, để ├─▶ không bị tách hai dòng; thụt lề của hàng vẫn giữ.
     if (!clipsRail) {
       return (
-        <Box key={`rail-${id}`} mono width={g.head.length + 1} flexShrink={0}>
-          <Text key={`rail-${id}-head`} color="subtle" wrap="truncate-end">
+        <Box key={`rail-${id}`} width={g.head.length + 1} flexShrink={0}>
+          <Text key={`rail-${id}-head`} mono color="subtle" wrap="truncate-end">
             {g.head}
           </Text>
         </Box>
       )
     }
     return (
-      <Box key={`rail-${id}`} mono width={g.head.length} flexShrink={0} position="relative" overflow="hidden">
+      <Box key={`rail-${id}`} width={g.head.length} flexShrink={0} position="relative" overflow="hidden">
         <Box position="absolute" top={0} left={0} flexDirection="column">
-          <Text key={`rail-${id}-head`} color="subtle">
+          <Text key={`rail-${id}-head`} mono color="subtle">
             {g.head}
           </Text>
           {g.body
             ? Array.from({ length: rows }, (_, r) => (
-                <Text key={`rail-${id}-${r}`} color="subtle">
+                <Text key={`rail-${id}-${r}`} mono color="subtle">
                   {g.body}
                 </Text>
               ))
@@ -513,7 +586,7 @@ export async function renderPane(
           <Button key="collapse-all" plain onPress={() => void collapseAll()}>
             <Text dimColor>▸ Thu hết</Text>
           </Button>
-          <Button key="clear-done" plain onPress={() => void clearDone($)}>
+          <Button key="clear-done" plain onPress={() => void clearDone($).then(r => (r.storeErr ? $.ui.toast('đã dọn cây, nhưng không ẩn được việc: lỗi store') : undefined))}>
             <Text dimColor>🧹 Dọn</Text>
           </Button>
           <Button key="toggle-email" plain onPress={() => void toggleHideEmail($)}>
@@ -542,8 +615,8 @@ export async function renderPane(
           <Text color="suggestion">↻</Text>
         </Button>
       </Box>
-      {/* Bảng tài khoản trên ô chữ đều (mono): cột tên / huy hiệu / mức ưu tiên và số % thẳng hàng giữa các tài khoản. */}
-      <Box key="accounts" mono flexDirection="column" flexShrink={0}>
+      {/* Bảng tài khoản trên ô chữ đều (Text mono; Box không có prop mono): cột tên / huy hiệu / mức ưu tiên và số % thẳng hàng giữa các tài khoản. */}
+      <Box key="accounts" flexDirection="column" flexShrink={0}>
         {accs.map(a => {
           // Khớp pickAccount: thiếu usage hoặc thiếu pct coi như đã dùng 100%.
           const over = !a.hasUsage || (a.h5 ?? 100) >= quotaOpts.max5h || (a.d7 ?? 100) >= quotaOpts.max7d
@@ -559,22 +632,18 @@ export async function renderPane(
           // Dòng 1: tên (email / TK{n}; đậm nếu đang đăng nhập) | huy hiệu | nút mức ưu tiên; dòng 2: quota, thụt 2.
           return (
             <Box key={`acc-${a.number}`} flexDirection="column" flexShrink={0}>
-              <Box flexDirection="row" flexShrink={0}>
-                <Box width={ACC_NAME_W} flexShrink={1}>
-                  <Text bold={a.active} wrap="truncate-end">
-                    {accName(a.number, a.email)}
-                  </Text>
-                </Box>
-                <Box width={ACC_BADGE_W} flexShrink={0}>
-                  {a.active && <Text dimColor>đang đăng nhập</Text>}
-                </Box>
+              <Box flexDirection="row" columnGap={1} flexShrink={0}>
+                <Text mono bold={a.active} wrap="truncate-end">
+                  {accName(a.number, a.email)}
+                </Text>
+                {a.active && <Text mono dimColor>đang đăng nhập</Text>}
                 <Button key={`prio-${a.number}`} plain onPress={() => void cyclePrio($, a.number).catch(() => undefined)}>
-                  <Text color={level === 'uu-tien' ? 'claude' : undefined} dimColor={level === 'khong-dung'}>
+                  <Text mono color={level === 'uu-tien' ? 'claude' : undefined} dimColor={level === 'khong-dung'}>
                     {PRIO_LABEL[level]}
                   </Text>
                 </Button>
               </Box>
-              <Text color={color} wrap="truncate-end">
+              <Text mono color={color} wrap="truncate-end">
                 {`  ${body}`}
               </Text>
             </Box>
@@ -614,9 +683,14 @@ export async function renderPane(
           )}
           {historyOpen &&
             history.map(j => (
-              <Text key={`history-${j.id}`} dimColor wrap="truncate-end">
-                {`${j.state === 'ok' ? '✓' : '✗'} ${j.title} · ${j.model} · ${fmtAgo(now - jobEnd(j))}`}
-              </Text>
+              <Box key={`history-${j.id}`} flexDirection="row" columnGap={1} flexShrink={0}>
+                <Button key={`history-hide-${j.id}`} plain onPress={() => void hideJobs($, j.id).catch(() => $.ui.toast('không ẩn được: lỗi store'))}>
+                  <Text dimColor>×</Text>
+                </Button>
+                <Text color={j.state === 'ok' ? undefined : 'error'} dimColor={j.state === 'ok'} wrap="truncate-end">
+                  {`${j.state === 'ok' ? '✓' : j.state === 'hang' ? '⚠' : '✗'} ${j.title} · ${j.model}${j.state === 'ok' ? '' : ` · ${j.state === 'hang' ? 'bị ngắt' : 'lỗi'}`} · ${fmtAgo(now - jobEnd(j))}`}
+                </Text>
+              </Box>
             ))}
         </Box>
       )}
@@ -636,16 +710,16 @@ export async function renderPane(
               {todoDone > 0 && <Text dimColor>{`✓ ${todoDone} việc đã xong`}</Text>}
               {broken.length > 0 && <Text color="warning" wrap="truncate-end">{`⚠ ${broken.length} việc gián đoạn — xem bên trên`}</Text>}
               {questionList.map(q => (
-                <Box key={`question-${q.id}`} flexDirection="row" flexShrink={0}>
-                  <Box flexShrink={1}>
-                    <Text color="warning" wrap="truncate-end">{`? ${q.text}`}</Text>
-                  </Box>
-                  <Box flexShrink={0}>
-                    <Text>{'  '}</Text>
-                  </Box>
+                <Box key={`question-${q.id}`} flexDirection="row" columnGap={1} flexShrink={0}>
                   <Button key={`q-done-${q.id}`} plain onPress={() => void doneQuestion(q.id)}>
                     <Text color="suggestion">✓</Text>
                   </Button>
+                  <Button key={`q-copy-${q.id}`} plain onPress={press => void copyQuestion(q.text, press.surface)}>
+                    <Text dimColor>copy</Text>
+                  </Button>
+                  <Box flexShrink={1}>
+                    <Text color="warning" wrap="wrap">{`? ${q.text}`}</Text>
+                  </Box>
                 </Box>
               ))}
             </Box>
@@ -653,7 +727,7 @@ export async function renderPane(
         </Box>
       )}
       {main ? (
-        <Box overflowX="scroll" flexDirection="column">
+        <Box flexDirection="column">
           {rootTree(main)}
         </Box>
       ) : (

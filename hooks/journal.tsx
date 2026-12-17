@@ -62,24 +62,73 @@ function trim(jobs: ConductorJob[], now: number): ConductorJob[] {
 }
 
 /**
- * Đọc – sửa – ghi có điều kiện theo version (hai phiên chung store không đè mất nhau): ghi trượt thì đọc lại thử lại, tối đa 5 lần.
+ * Đọc – sửa – ghi. `$.store` của Claude Code 2.1.325 chỉ có get/set thường (không còn version / ifVersion),
+ * nên hai phiên ghi cùng lúc có thể đè nhau; khoảng hở chỉ giữa một lần get và một lần set.
  * `change` trả `undefined` nghĩa là không có gì để ghi. Trả true khi đã ghi. Lỗi store thì throw: nơi gọi bọc `quiet`.
  */
-export async function mutateJobs($: EngineInterface, change: (jobs: ConductorJob[], now: number) => ConductorJob[] | undefined): Promise<boolean> {
+export function mutateJobs($: EngineInterface, change: (jobs: ConductorJob[], now: number) => ConductorJob[] | undefined): Promise<boolean> {
+  // Xếp hàng trong module: hai lần đọc – sửa – ghi của cùng module không xen nhau (thay cho ifVersion đã bỏ).
+  const run = jobsQueue.then(() => withTimeout(mutateJobsNow($, change)))
+  jobsQueue = run.catch(() => undefined)
+  return run
+}
+
+let jobsQueue: Promise<unknown> = Promise.resolve()
+
+/** Mỗi bước của hàng đợi store tối đa chừng này; quá thì bước đó lỗi, hàng đợi đi tiếp (không kẹt vĩnh viễn). */
+export const STORE_STEP_MS = 10_000
+
+/** Bọc một bước store bằng timeout. Môi trường không có setTimeout thì chạy thẳng. */
+export function withTimeout<T>(work: Promise<T>, ms = STORE_STEP_MS): Promise<T> {
+  if (typeof setTimeout !== 'function') return work
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`store quá ${ms / 1000} giây`)), ms)
+  })
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer))
+}
+
+/** Bản đã kết thúc thắng bản đang chạy; cùng loại thì bản có endedAt / beatAt mới hơn thắng; bằng nhau thì giữ `ours`. */
+function newerJob(ours: ConductorJob, theirs: ConductorJob): ConductorJob {
+  const oursEnded = ours.endedAt !== undefined
+  const theirsEnded = theirs.endedAt !== undefined
+  const win = oursEnded !== theirsEnded ? (oursEnded ? ours : theirs) : (theirs.endedAt ?? theirs.beatAt) > (ours.endedAt ?? ours.beatAt) ? theirs : ours
+  return ours.hidden || theirs.hidden ? { ...win, hidden: true } : win
+}
+
+/**
+ * Gộp khi ghi (phiên khác có thể đã ghi sau lần đọc `base`): việc của `next` trộn với bản mới nhất theo id;
+ * việc phiên khác vừa thêm được giữ; việc mình chủ động bỏ (có trong `base`, không có trong `next`) thì bỏ.
+ */
+export function mergeJobs(base: ConductorJob[], next: ConductorJob[], latest: ConductorJob[]): ConductorJob[] {
+  const latestById = new Map(latest.map(j => [j.id, j]))
+  const baseById = new Map(base.map(j => [j.id, j]))
+  const nextIds = new Set(next.map(j => j.id))
+  const removed = new Set(base.map(j => j.id).filter(id => !nextIds.has(id)))
+  const same = (a: ConductorJob | undefined, b: ConductorJob) => !!a && JSON.stringify(a) === JSON.stringify(b)
+  const mine = next.map(j => {
+    const other = latestById.get(j.id)
+    if (!other) return j
+    const before = baseById.get(j.id)
+    // Mình không sửa việc này: lấy bản của phiên khác (giữ thay đổi của họ, vd reviveJob đưa về 'run').
+    if (same(before, j)) return other
+    // Phiên khác không đụng việc này kể từ lần đọc: giữ thay đổi của mình.
+    if (same(before, other)) return j
+    // Cả hai cùng sửa: bản đã kết thúc / mới hơn thắng.
+    return newerJob(j, other)
+  })
+  return [...mine, ...latest.filter(j => !nextIds.has(j.id) && !removed.has(j.id))]
+}
+
+async function mutateJobsNow($: EngineInterface, change: (jobs: ConductorJob[], now: number) => ConductorJob[] | undefined): Promise<boolean> {
   const now = await $.clock.now()
-  for (let i = 0; i < 5; i++) {
-    const held = await $.store.get(JOBS_KEY, { isVersioned: true })
-    const next = change(parseJobs(held?.value), now)
-    if (!next) return false
-    const out = trim(next, now)
-    if (typeof held?.version !== 'number') {
-      await $.store.set(JOBS_KEY, out) // không có version: ghi thường
-      return true
-    }
-    const res = await $.store.set(JOBS_KEY, out, { ifVersion: held.version })
-    if (!res || res.isSet !== false) return true // ghi trượt (isSet false) mới đọc lại thử tiếp
-  }
-  return false
+  const base = parseJobs(await $.store.get(JOBS_KEY))
+  const next = change(base, now)
+  if (!next) return false
+  // Đọc lại ngay trước khi ghi rồi gộp, để không đè mất việc phiên khác vừa ghi.
+  const latest = parseJobs(await $.store.get(JOBS_KEY))
+  await $.store.set(JOBS_KEY, trim(mergeJobs(base, next, latest), now))
+  return true
 }
 
 /** Thêm việc mới (hoặc thay việc cùng id). */

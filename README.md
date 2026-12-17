@@ -9,7 +9,7 @@ Việc có thể giao cho các tài khoản Claude khác (quản lý bằng `csw
 | Thành phần | Làm gì |
 |---|---|
 | Quy tắc điều phối | Nằm trong mô tả tool `giao_viec` (luôn có trong prompt, kể cả máy có managed settings chặn `prompt.compose`); subagent `coder`/`batch` tự đánh giá: vừa sức thì làm, lớn thì chia tiếp |
-| Ẩn Edit/Write ở phiên chính | Buộc giao việc sửa code; Bash ghi/sửa file ở phiên chính cũng bị từ chối |
+| Chặn Edit/Write ở phiên chính | Edit/Write/NotebookEdit vẫn hiện trong danh sách tool (Claude Code 2.1.325 không còn cách ẩn tool), nhưng phiên chính gọi thì bị từ chối (`tool.check` / `tool.call` trả deny) kèm lời nhắc giao bằng `giao_viec`; subagent và worker vẫn dùng được; `/conductor off` tắt chặn. Bash ghi/sửa file ở phiên chính cũng bị từ chối |
 | Tool `giao_viec` | Mặc định cho mọi việc làm thật: chọn model theo mức và tài khoản cswap còn nhiều quota nhất, chạy `cswap run N -- -p …` |
 | Theo dõi worker | Chỉ ngắt khi im lặng quá lâu (treo) hoặc vượt trần; bị ngắt thì trả `session_id` + file đã đổi để làm tiếp (`tiep_phien`) |
 | Nhắc review | Hết lượt mà còn code chưa review (`giao_viec` `loai='review'`, hoặc `conductor:reviewer` khi không giao được) thì tự gửi lượt nhắc (tối đa 2 lần). Chỉ sửa tài liệu (`.md` `.mdx` `.txt` `.rst` `.adoc`, README/CHANGELOG/LICENSE/NOTICE) thì không cần review |
@@ -54,7 +54,7 @@ Mọi thẻ **thu gọn mặc định** (chỉ thấy tiêu đề và dòng `▸
 
 ## Dọn việc xong và VIỆC CHỜ (0.7.0)
 
-**🧹 Dọn** (nút `clear-done` ở hàng nút dưới `CONDUCTOR`, cạnh Mở hết / Thu hết; lệnh `/conductor don`): bỏ khỏi cây các nút đã xong (`✓`). Giữ nút gốc, nút đang chạy / lỗi / treo, và mọi nút cha của các nút giữ lại (không để nút con mồ côi). Cây ghi lại với `lasts: "transcript"`. Nhật ký việc (VIỆC TRƯỚC ĐÓ, `viec_da_giao`) không đụng.
+**🧹 Dọn** (nút `clear-done` ở hàng nút dưới `CONDUCTOR`, cạnh Mở hết / Thu hết; lệnh `/conductor don`): ẩn khỏi cây mọi nút không đang chạy: xong (`✓`), lỗi và bị ngắt (`⚠`). Giữ nút gốc, nút đang chạy và mọi nút cha của nút đang chạy (không để nút con mồ côi). Muốn bỏ riêng một nút lỗi hay bị ngắt thì bấm **×** cạnh nút đó; nút đang chạy không có ×. Cây ghi lại với `lasts: "transcript"`. Nhật ký việc không bị đụng: việc bị ngắt đã ẩn khỏi cây vẫn còn trong VIỆC TRƯỚC ĐÓ và `viec_da_giao` để làm tiếp.
 
 **VIỆC CHỜ · n** nằm trên cây, dưới khối tài khoản và VIỆC TRƯỚC ĐÓ. `n` = việc đang làm + việc chờ + câu hỏi chờ + việc gián đoạn. Bấm tiêu đề (`pending-toggle`) để thu gọn / mở; mặc định **mở** (atom `pendingClosed`, mặc định `false`). Mỗi phần chỉ hiện khi có dữ liệu; không phần nào có dữ liệu thì cả khối ẩn.
 
@@ -169,7 +169,7 @@ Cấu hình (`userConfig`, sửa trong `/config` hoặc `pluginConfigs.conductor
 
 `cswap list --json` hỏi endpoint usage cho mọi tài khoản đã cũ; nhiều cửa sổ gọi dồn thì bị 429. Plugin giữ một bản quota **dùng chung giữa các phiên** (`$.store` khoá `quotaCache`):
 
-- Bản còn mới (TTL `quotaRefreshMinutes`, mặc định 15 phút, cộng lệch ngẫu nhiên ≤ 20%) thì mọi phiên dùng lại, không gọi cswap. Mỗi lúc chỉ một phiên được gọi (khoá ghi có version, hết hạn sau 90 giây nếu phiên chết).
+- Bản còn mới (TTL `quotaRefreshMinutes`, mặc định 15 phút, cộng lệch ngẫu nhiên ≤ 20%) thì mọi phiên dùng lại, không gọi cswap. Mỗi lúc chỉ một phiên được gọi (khoá ghi có version, hết hạn sau 130 giây nếu phiên chết). Nút ↻ chạy thêm `cswap list` (bỏ kết quả) trước `cswap list --json` để cswap làm mới usage.
 - `giao_viec`, `/conductor status`, mở phiên và khi worker xong đều dùng bản chung, không ép đọc; chỉ đọc khi quá TTL và không đang lùi.
 - Nút ↻ ép đọc tối đa một lần mỗi 60 giây (tính từ lần thử gần nhất của mọi phiên) và không đọc khi đang lùi (toast giờ thử lại).
 - cswap báo lỗi / 429 / số liệu không làm mới được (`usageError`, `usageAgeSeconds` > 15 phút) thì lùi 5 → 10 → 20 → 40 → 60 phút (hoặc `usageRetryAt` của cswap nếu dài hơn, tối đa 60 phút). Trong lúc lùi pane giữ số liệu cũ và ghi `TÀI KHOẢN · … · dữ liệu cũ · thử lại HH:mm` (giờ Việt Nam). Đọc thành công thì hết lùi.
