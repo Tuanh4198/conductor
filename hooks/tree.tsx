@@ -710,14 +710,18 @@ export async function renderPane(
               {todoDone > 0 && <Text dimColor>{`✓ ${todoDone} việc đã xong`}</Text>}
               {broken.length > 0 && <Text color="warning" wrap="truncate-end">{`⚠ ${broken.length} việc gián đoạn — xem bên trên`}</Text>}
               {questionList.map(q => (
-                <Box key={`question-${q.id}`} flexDirection="row" columnGap={1} flexShrink={0}>
-                  <Button key={`q-done-${q.id}`} plain onPress={() => void doneQuestion(q.id)}>
-                    <Text color="suggestion">✓</Text>
-                  </Button>
-                  <Button key={`q-copy-${q.id}`} plain onPress={press => void copyQuestion(q.text, press.surface)}>
-                    <Text dimColor>copy</Text>
-                  </Button>
-                  <Box flexShrink={1}>
+                <Box key={`question-${q.id}`} flexDirection="row" flexWrap="nowrap" flexShrink={0} alignItems="flex-start" columnGap={1}>
+                  <Box flexShrink={0}>
+                    <Button key={`q-done-${q.id}`} plain onPress={() => void doneQuestion(q.id)}>
+                      <Text color="suggestion">✓</Text>
+                    </Button>
+                  </Box>
+                  <Box flexShrink={0}>
+                    <Button key={`q-copy-${q.id}`} plain onPress={press => void copyQuestion(q.text, press.surface)}>
+                      <Text dimColor>copy</Text>
+                    </Button>
+                  </Box>
+                  <Box flexGrow={1} flexShrink={1} minWidth={0}>
                     <Text color="warning" wrap="wrap">{`? ${q.text}`}</Text>
                   </Box>
                 </Box>
@@ -727,7 +731,7 @@ export async function renderPane(
         </Box>
       )}
       {main ? (
-        <Box flexDirection="column">
+        <Box flexDirection="column" marginTop={1}>
           {rootTree(main)}
         </Box>
       ) : (
