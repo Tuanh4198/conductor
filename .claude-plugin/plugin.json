@@ -1,7 +1,7 @@
 {
   "name": "conductor",
-  "version": "0.8.4",
-  "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap; pane cây điều phối.",
+  "version": "0.9.0",
+  "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap; chế độ AFK làm liên tục khi người dùng vắng; pane cây điều phối.",
   "types": "./types/index.d.ts",
   "network": {
     "hosts": ["raw.githubusercontent.com"]
@@ -33,14 +33,14 @@
     },
     "max5h": {
       "type": "number",
-      "title": "Ngưỡng quota 5 giờ (%)",
-      "description": "Tài khoản dùng từ mức này trở lên trong cửa sổ 5 giờ thì không giao thêm.",
+      "title": "Ngưỡng mềm quota 5 giờ (%)",
+      "description": "Ngưỡng mềm: tài khoản dưới mức này được ưu tiên. Mọi tài khoản đều qua ngưỡng thì vẫn giao cho tài khoản còn quota thật (dưới 100%); chỉ từ chối khi đã hết hẳn.",
       "default": 85
     },
     "max7d": {
       "type": "number",
-      "title": "Ngưỡng quota 7 ngày (%)",
-      "description": "Tài khoản dùng từ mức này trở lên trong cửa sổ 7 ngày thì không giao thêm.",
+      "title": "Ngưỡng mềm quota 7 ngày (%)",
+      "description": "Ngưỡng mềm: tài khoản dưới mức này được ưu tiên. Mọi tài khoản đều qua ngưỡng thì vẫn giao cho tài khoản còn quota thật (dưới 100%); chỉ từ chối khi đã hết hẳn.",
       "default": 90
     },
     "activePenalty": {
@@ -66,6 +66,18 @@
       "title": "Phút giữa hai lần đọc quota",
       "description": "Quota cswap được đọc tối đa một lần mỗi chừng này phút, dùng chung giữa các cửa sổ (cộng lệch ngẫu nhiên tới 20%). Giao việc dùng bản đã đọc; nút ↻ ép đọc tối đa một lần mỗi 60 giây. Lỗi / 429 thì tự lùi 5 → 60 phút.",
       "default": 15
+    },
+    "workerPermission": {
+      "type": "string",
+      "title": "Chế độ quyền của worker",
+      "description": "'auto' (mặc định): mọi worker chạy --permission-mode auto như phiên điều phối (bộ kiểm an toàn và deny rule vẫn hiệu lực), việc chỉ đọc tắt Edit/Write. 'acceptEdits': hành vi cũ (worker sửa file dùng acceptEdits, worker chỉ đọc chạy chế độ mặc định). Giá trị khác coi là 'auto'.",
+      "default": "auto"
+    },
+    "afkMaxHours": {
+      "type": "number",
+      "title": "Giờ tối đa của chế độ AFK",
+      "description": "Chế độ AFK (người dùng vắng, điều phối tự làm tiếp) tự tắt sau chừng này giờ kể từ lúc bật.",
+      "default": 8
     }
   }
 }

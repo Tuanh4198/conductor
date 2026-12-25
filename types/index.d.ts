@@ -74,10 +74,50 @@ export type QuotaAccount = {
   disabled?: boolean
   /** Mốc (ms) lúc số liệu h5 / d7 được cswap đo; số cũ giữ lại khi cswap không đọc được chỉ dùng tới 2 giờ. */
   usageAt?: number
+  /** Mốc (ms) số đo TRỰC TIẾP của cửa sổ 5 giờ / 7 ngày (rate_limit_event của worker, session.measure); mới hơn số cswap thì giữ. */
+  h5At?: number
+  d7At?: number
   /** Tuổi (giây) số liệu lúc đọc (chỉ dùng nội bộ khi đọc, không lưu). */
   ageS?: number
   /** Thời điểm (ms) cswap cho thử lại (Retry-After), nếu có. */
   retryAt?: number
+}
+
+/**
+ * Chế độ AFK của một phiên điều phối (atom theo phiên, không lưu bền sang phiên khác; reload plugin vẫn giữ).
+ * Người dùng vắng mặt: điều phối và worker làm liên tục, plugin tự gửi lời nhắc tiếp khi lượt kết thúc.
+ */
+export type AfkState = {
+  on: boolean
+  /** Lúc bật (ms). */
+  startedAt: number
+  /** Số lượt tự tiếp đã gửi. */
+  turns: number
+  /** Số lượt liền nhau kết thúc mà không gọi tool nào (2 thì phanh). */
+  idleTurns: number
+  /** Đang chờ (hết quota / thử lại sau lỗi) tới mốc ms này; 0 = không chờ. */
+  waitUntil: number
+  /** Đã đưa AFK_RULES cho điều phối chưa (qua tin nhắn người dùng hoặc lời nhắc tự tiếp đầu tiên). */
+  rulesSent?: boolean
+  /** Số lần gọi tool ở phiên chính từ lần tự tiếp gần nhất. */
+  calls?: number
+  /** Số lần lượt kết thúc vì lỗi liên tiếp (thử lại sau 1, 5, 15 phút rồi tắt). */
+  errCount?: number
+  /** Lý do tắt gần nhất (hiện mờ trên pane). */
+  reason?: string
+  /** Phiên chính đang trong một lượt (bật ở prompt.submit, tắt ở turn.complete; session.start đặt về false): nhịp phút không tự tiếp. */
+  inTurn?: boolean
+  /** Mốc hoạt động gần nhất của phiên chính (ms): đặt inTurn, gọi tool, giao việc. inTurn mà im quá 60 phút và không còn nút chạy thì coi cờ là kẹt. */
+  activeAt?: number
+  /** Mốc dự phòng (ms) khi lượt kết thúc mà còn nút đang chạy: tới mốc mà phiên rảnh, không có lượt mới thì tự tiếp; 0 = không đặt. */
+  fallbackAt?: number
+  /** Lúc đặt mốc dự phòng đầu tiên (ms): subagent còn chạy thì gia hạn tối đa 60 phút từ đây. */
+  fallbackFrom?: number
+  /** Số lượt tự tiếp liền nhau có gọi giao_viec / Agent mà không cái nào thành công (3 thì tắt). */
+  burnTurns?: number
+  /** Lượt hiện tại: số lần gọi giao_viec / Agent, và đã có cái nào thành công chưa. */
+  delegCalls?: number
+  delegOk?: boolean
 }
 
 /**
@@ -179,6 +219,8 @@ declare module 'claude-code' {
       quotaBusy: boolean
       /** Quota đang lùi vì cswap lỗi / 429: mốc (ms) được thử lại; 0 = không lùi. */
       quotaRetryAt: number
+      /** Chế độ AFK của phiên (mặc định tắt). */
+      afk: Shaped<AfkState>
       /** Nhịp vẽ lại để thời gian chạy tăng dần. */
       tick: number
     }

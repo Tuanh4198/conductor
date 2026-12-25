@@ -2,6 +2,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { mergeJobs } from '../hooks/journal.tsx'
+import { applyLive, effective, keepNewerLive, measureTarget } from '../hooks/quota.tsx'
+import type { QuotaAccount } from '../types'
 
 const TOOL = 'mcp__conductor__giao_viec'
 let lastEnv: Record<string, string>[] = []
@@ -148,18 +150,33 @@ test('giao_viec cho_sua + tiep_phien truyền đúng cờ', async ($, on) => {
   await $.tool.call({ tool: TOOL, viec: 'làm tiếp', muc: 'kho', cho_sua: true, tai_khoan: 2, tiep_phien: 's-old' } as never)
   const argv = spawned[0] ?? []
   expect(argv.slice(0, 7)).toEqual(['cswap', 'run', '2', '--', '-p', '--model', 'opus'])
-  expect(argv).toContain('acceptEdits')
+  expect(argv.join(' ')).toContain('--permission-mode auto')
+  expect(argv).not.toContain('--disallowedTools')
   expect(argv.slice(-2)).toEqual(['--resume', 's-old'])
 })
 
-test('mọi tài khoản quá ngưỡng thì không giao', async ($, on) => {
+test('ngưỡng mềm: mọi tài khoản qua max5h nhưng còn quota thật thì vẫn giao, lý do ghi "sắp hết"', async ($, on) => {
   mock.env(on, {})
-  mock.clock(on)
-  const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), [])
+  mock.clock(on, { now: Date.parse('2026-12-15T10:00:00Z') })
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), ['{"type":"result","result":"OK","session_id":"s"}'])
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  // TK3: 95 điểm; TK2: 88 + 15 phạt đang đăng nhập = 103 → chọn TK3.
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3'])
+  expect(t).toContain('sắp hết: 5 giờ còn 5%, 7 ngày còn 80%')
+})
+
+test('mọi tài khoản đã hết 100%: không giao, câu từ chối nêu cửa sổ hết và giờ đặt lại giờ Việt Nam', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: Date.parse('2026-12-15T10:00:00Z') })
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 100, d7: 20 }, { h5: 100, d7: 30 }), [])
   const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
   expect(spawned.length).toBe(0)
   expect(t).toContain('Không giao được')
-  expect(t).toContain('2026-12-15T20:00:00Z')
+  // TK3 hết 5 giờ, đặt lại 20:00Z = 03:00 ngày 16/12 giờ Việt Nam (khác ngày với T0 = 17:00 15/12).
+  expect(t).toContain('tài khoản 3: HẾT 5 giờ (đặt lại 03:00 16/12) · 5 giờ còn 0%, 7 ngày còn 80%')
+  expect(t).toContain('tài khoản 4: cần đăng nhập lại')
+  expect(t).toContain('Chờ tới 03:00 16/12')
+  expect(t).toContain('AskUserQuestion')
 })
 
 test('worker treo: ngắt sau 5 phút im lặng, trả session_id và file đã đổi', async ($, on) => {
@@ -251,10 +268,10 @@ test('phiên chính: Bash ghi file bị từ chối, Bash đọc vẫn chạy; s
   on('tool.call', () => ({ result: {} as never }))
   on('ui.status', () => ({ value: undefined }))
   const run = (command: string, agentId?: string) => $.tool.call({ tool: 'Bash', command, ...(agentId ? { agentId } : {}) } as never)
-  expect((await run("printf 'x' > hello.txt")).deny).toContain('giao_viec')
+  expect((await run("printf 'x' > hello.ts")).deny).toContain('giao_viec')
   expect((await run('git diff')).deny).toBeUndefined()
   expect((await run('npm test > /dev/null 2>&1')).deny).toBeUndefined()
-  expect((await run("printf 'x' > hello.txt", 'a1')).deny).toBeUndefined()
+  expect((await run("printf 'x' > hello.ts", 'a1')).deny).toBeUndefined()
 })
 
 // ---- Cây điều phối + pane ----
@@ -428,9 +445,9 @@ test('pane: danh sách tài khoản với % còn lại, giờ đặt lại; cầ
   expect((await ui.find({ type: 'Text', text: /đang đăng nhập/ }))?.props.dimColor).toBe(true)
   expect(await ui.find({ type: 'Text', text: /TK2/ })).toBeUndefined() // có email thì không hiện TK2
   expect((await ui.find({ type: 'Text', text: /^\s+5h còn\s+66% · 7d còn\s+89%$/ }))?.props.color).toBeUndefined()
-  // TK3 không có email: dòng 1 là "TK3". 5h dùng 90% ≥ ngưỡng 85% → vàng; đặt lại 20:00Z = 03:00 giờ VN, trong vòng 24 giờ nên chỉ có HH:mm.
+  // TK3 không có email: dòng 1 là "TK3". 5h dùng 90% ≥ ngưỡng 85% → vàng; cửa sổ căng nhất là 5h, đặt lại 20:00Z = 03:00 ngày 16/12 giờ VN (khác ngày).
   expect(await ui.find({ type: 'Text', text: /^TK3$/ })).toBeDefined()
-  const tk3 = await ui.find({ type: 'Text', text: /^\s+5h còn\s+10% · 7d còn\s+80%  ↻03:00$/ })
+  const tk3 = await ui.find({ type: 'Text', text: /^\s+5h còn\s+10% · 7d còn\s+80%  ↻5h 03:00 16\/12$/ })
   expect(tk3?.props.color).toBe('warning')
   expect(await ui.find({ type: 'Text', text: /^TK4$/ })).toBeDefined()
   const tk4 = await ui.find({ type: 'Text', text: /^\s+cần đăng nhập lại$/ })
@@ -1365,7 +1382,7 @@ test('giao_viec thoát sớm sau khi giữ chỗ (không có tài khoản): vi�
   mock.clock(on, { now: T0 })
   stubConv(on)
   presetStore = { jobs: [JOB({ id: 'r', title: 'Việc nhả chỗ', workerSession: 'sess-r' })] }
-  const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), []) // mọi tài khoản quá ngưỡng
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 100, d7: 20 }, { h5: 100, d7: 30 }), []) // mọi tài khoản quá ngưỡng
   const t = textOf(await $.tool.call({ tool: TOOL, viec: 'Làm tiếp', muc: 'nhe', cho_sua: false, tiep_phien: 'sess-r' } as never))
   expect(t).toContain('Không giao được')
   expect(spawned.length).toBe(0)
@@ -1561,7 +1578,8 @@ test('giao_viec loai=review: luôn chỉ đọc (kể cả cho_sua=true), brief 
   const argv = spawned[1] ?? []
   expect(argv.slice(5, 7)).toEqual(['--model', 'opus']) // theo mức 'kho' của lần sửa trước
   expect(argv).not.toContain('acceptEdits')
-  expect(spawned[0]).toContain('acceptEdits') // lần 'lam' vẫn sửa được
+  expect(argv).toContain('--disallowedTools') // review chỉ đọc: tắt Edit/Write
+  expect(spawned[0]).not.toContain('--disallowedTools') // lần 'lam' cho_sua vẫn sửa được
   expect(lastInputs[1]).toContain('[REVIEW')
   expect(lastInputs[1]).toContain('git diff --cached')
   expect(lastInputs[1]).toContain('Không thấy lỗi')
@@ -1702,11 +1720,11 @@ test('giao_viec cho_sua: git status lỗi → vẫn dirty (mặc định an toà
 test('review không giao được (mọi tài khoản quá ngưỡng): vẫn chưa review, kết quả dặn hỏi người dùng', async ($, on) => {
   treeBase(on, false)
   on('classic.Stop', () => ({}))
-  fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), [])
+  fakeCswap(on, ACCOUNTS({ h5: 100, d7: 20 }, { h5: 100, d7: 30 }), [])
   await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
   const t = textOf(await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never))
   expect(t).toContain('Không giao được')
-  expect(t).toContain('hỏi người dùng')
+  expect(t).toContain('AskUserQuestion')
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
 })
 
@@ -1729,7 +1747,7 @@ test('tool.call giao_viec loai=review không giao được (mọi tài khoản q
   mock.clock(on)
   on('tool.call', () => ({ result: {} as never }))
   on('classic.Stop', () => ({}))
-  const spawned = fakeCswap(on, ACCOUNTS({ h5: 95, d7: 20 }, { h5: 88, d7: 30 }), [])
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 100, d7: 20 }, { h5: 100, d7: 30 }), [])
   await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
   await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
   expect(spawned.length).toBe(0)
@@ -2342,4 +2360,887 @@ test('thẻ Điều phối: không có tài khoản đang đăng nhập thì kh�
   expect(await ui.find({ type: 'Text', text: /^● Điều phối · claude-opus-5-5$/ })).toBeDefined() // parentModel của spawn
   expect(await ui.find({ type: 'Text', text: /tài khoản điều phối/ })).toBeUndefined()
   await ui.unmount()
+})
+
+// ---- 0.9.0: quota trực tiếp, ngưỡng mềm, quyền worker, chốt ghi file ở phiên điều phối ----
+
+const T0S = Date.parse('2026-12-15T10:00:00Z') / 1000
+const statusText = async ($: { command: { run: (x: never) => Promise<unknown> } }) => String(((await status($)) as { text?: unknown }).text ?? '')
+const rleLine = (info: Record<string, unknown>) => JSON.stringify({ type: 'rate_limit_event', rate_limit_info: info })
+
+test('rate_limit_event (unifiedWindows dạng object) cập nhật quota đúng tài khoản worker; bỏ cửa sổ theo model', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  on('command.run', () => ({ text: '' }))
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [
+    '{"type":"system","subtype":"init","session_id":"s-r"}',
+    rleLine({ status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.42, resetsAt: T0S + 3600, status: 'allowed' }, seven_day: { utilization: 0.9, resetsAt: T0S + 86400 }, seven_day_opus: { utilization: 0.99 } } }),
+    OKLINE('XONG'),
+  ])
+  textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3'])
+  const s = await statusText($)
+  expect(s).toContain('Tài khoản 3: 5 giờ 42%, 7 ngày 90%')
+  expect(s).toContain('Tài khoản 2 (a@example.com) · đang đăng nhập: 5 giờ 34%, 7 ngày 11%') // tài khoản khác không đổi
+})
+
+test('rate_limit_event dạng mảng và dạng cũ (rateLimitType + utilization); giá trị không hợp lệ bị bỏ qua', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  on('command.run', () => ({ text: '' }))
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [
+    rleLine({ unifiedWindows: [{ window: 'seven_day', utilization: 0.55, resetsAt: T0S + 86400 }, { window: 'five_hour', utilization: 'x' }, { window: 'seven_day_sonnet', utilization: 0.1 }] }),
+    rleLine({ rateLimitType: 'five_hour', utilization: 0.25, resetsAt: T0S + 3600 }),
+    OKLINE('XONG'),
+  ])
+  textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(await statusText($)).toContain('Tài khoản 3: 5 giờ 25%, 7 ngày 55%')
+})
+
+test('session.measure ghi số Claude Code hiển thị cho tài khoản active; cswap vừa đổi tài khoản thì ghi cho tài khoản khớp giờ đặt lại 7 ngày', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = sharedQuota({
+    accounts: [
+      { number: 2, active: true, email: 'a@example.com', status: 'ok', hasUsage: true, h5: 30, d7: 10, d7Reset: '2026-12-20T00:00:00.000Z' },
+      { number: 3, active: false, status: 'ok', hasUsage: true, h5: 5, d7: 5, d7Reset: '2026-12-18T00:00:00.000Z' },
+    ],
+  })
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  const measure = (rateLimits: unknown[], changed = ['rateLimits']) => $.session.measure({ context: {}, rateLimits, changed } as never)
+  // Giờ đặt lại 7 ngày khớp TK3 (lệch 3 phút), không khớp TK2 đang active → ghi cho TK3.
+  await measure([{ kind: 'five_hour', percentUsed: 23.5, resetsAt: '2026-12-15T12:00:00Z' }, { kind: 'seven_day', percentUsed: 41, resetsAt: '2026-12-18T00:03:00Z' }])
+  expect(await statusText($)).toContain('Tài khoản 3: 5 giờ 23.5%, 7 ngày 41%')
+  // Khớp tài khoản active → ghi cho active.
+  await measure([{ kind: 'seven_day', percentUsed: 12, resetsAt: '2026-12-20T00:00:30Z' }])
+  expect(await statusText($)).toContain('Tài khoản 2 (a@example.com) · đang đăng nhập: 5 giờ 30%, 7 ngày 12%')
+  // Không đổi rateLimits thì bỏ qua.
+  await measure([{ kind: 'seven_day', percentUsed: 99, resetsAt: '2026-12-20T00:00:30Z' }], ['context'])
+  expect(await statusText($)).toContain('7 ngày 12%')
+})
+
+test('session.measure trong phiên worker không ghi quota', async ($, on) => {
+  mock.env(on, { CONDUCTOR_WORKER: '1' })
+  mock.clock(on, { now: T0 })
+  presetStore = sharedQuota()
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  await $.session.measure({ context: {}, rateLimits: [{ kind: 'five_hour', percentUsed: 77 }], changed: ['rateLimits'] } as never)
+  expect(await statusText($)).toContain('5 giờ 30%')
+})
+
+test('số trực tiếp mới hơn không bị số cswap cũ hơn đè; số cswap mới hơn thì thay', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = sharedQuota({
+    at: T0 - 30 * 60_000,
+    tryAt: T0 - 30 * 60_000,
+    accounts: [
+      { number: 2, active: true, email: 'a@example.com', status: 'ok', hasUsage: true, h5: 50, h5At: T0 - 20 * 60_000, d7: 10 },
+      { number: 3, active: false, status: 'ok', hasUsage: true, h5: 60, h5At: T0 - 60_000, usageAt: T0 - 60_000, d7: 20 },
+    ],
+  })
+  const list = JSON.stringify({
+    schemaVersion: 1,
+    accounts: [
+      { number: 2, email: 'a@example.com', active: true, usageStatus: 'ok', usage: { fiveHour: { pct: 30 }, sevenDay: { pct: 10 } } },
+      { number: 3, active: false, usageStatus: 'ok', usageAgeSeconds: 600, usage: { fiveHour: { pct: 10 }, sevenDay: { pct: 15 } } },
+    ],
+  })
+  const st = countingCswap(on, list)
+  const s = await statusText($) // bản chung quá TTL: đọc cswap một lần
+  expect(st.reads).toBe(1)
+  expect(s).toContain('Tài khoản 3: 5 giờ 60%, 7 ngày 15%') // 5 giờ: số trực tiếp (1 phút trước) mới hơn số cswap (10 phút trước)
+  expect(s).toContain('Tài khoản 2 (a@example.com) · đang đăng nhập: 5 giờ 30%') // cswap (vừa đo) mới hơn số trực tiếp 20 phút trước
+})
+
+test('cửa sổ đã qua giờ đặt lại tính 0%: vẫn chọn được, status hiện 0%', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = sharedQuota({
+    accounts: [
+      { number: 2, active: true, email: 'a@example.com', status: 'ok', hasUsage: true, h5: 100, d7: 10 },
+      { number: 3, active: false, status: 'ok', hasUsage: true, h5: 100, h5Reset: new Date(T0 - 60_000).toISOString(), d7: 50 },
+    ],
+  })
+  const { st, spawned } = countingWorker(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(st.reads).toBe(0)
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '3'])
+  expect(t).toContain('5 giờ 0%, 7 ngày 50%')
+  expect(await statusText($)).toContain('Tài khoản 3: 5 giờ 0%, 7 ngày 50%')
+})
+
+test('mọi tài khoản 100%: đọc lại cswap đúng một lần (bỏ TTL) rồi từ chối, nêu đúng cửa sổ chặn và giờ đặt lại của cửa sổ đó', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  const rows = [
+    { number: 2, active: true, email: 'a@example.com', status: 'ok', hasUsage: true, h5: 25, h5Reset: '2026-12-15T12:00:00Z', d7: 100, d7Reset: '2026-12-16T06:10:00Z' },
+    { number: 3, active: false, status: 'ok', hasUsage: true, h5: 100, h5Reset: '2026-12-15T11:30:00Z', d7: 50, d7Reset: '2026-12-20T00:00:00Z' },
+  ]
+  presetStore = sharedQuota({ at: T0 - 5 * 60_000, tryAt: T0 - 5 * 60_000, accounts: rows })
+  const list = JSON.stringify({
+    schemaVersion: 1,
+    accounts: rows.map(r => ({
+      number: r.number,
+      email: r.email,
+      active: r.active,
+      usageStatus: 'ok',
+      usage: { fiveHour: { pct: r.h5, resetsAt: r.h5Reset }, sevenDay: { pct: r.d7, resetsAt: r.d7Reset } },
+    })),
+  })
+  const { st, spawned } = countingWorker(on, list)
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(st.reads).toBe(1) // đúng một lần đọc lại trước khi từ chối
+  expect(st.refreshes).toBe(0) // không chạy `cswap list` làm mới bảng
+  expect(spawned.length).toBe(0)
+  expect(t).toContain('Không giao được')
+  // TK2 bị chặn vì 7 ngày: giờ đặt lại là của cửa sổ 7 ngày (13:10 16/12), không phải giờ 5 giờ (19:00).
+  expect(t).toContain("tài khoản 2 (a@example.com): HẾT 7 ngày (đặt lại 13:10 16/12) · 5 giờ còn 75%, 7 ngày còn 0% · số đo 0' trước")
+  expect(t).toContain('tài khoản 3: HẾT 5 giờ (đặt lại 18:30) · 5 giờ còn 0%, 7 ngày còn 50%')
+  expect(t).toContain('Chờ tới 18:30')
+  expect(t).toContain('Dùng subagent trên tài khoản điều phối')
+  // Gọi lại ngay: trong 60 giây kể từ lần thử, không đọc thêm.
+  await $.tool.call({ tool: TOOL, viec: 'y', muc: 'nhe', cho_sua: false } as never)
+  expect(st.reads).toBe(1)
+})
+
+test('quyền worker mặc định auto: cho_sua chỉ auto; lam chỉ đọc / review tắt Edit,Write và brief dặn chỉ đọc', async ($, on) => {
+  treeBase(on, false)
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
+  await $.tool.call({ tool: TOOL, viec: 'Sửa', cho_sua: true } as never)
+  await $.tool.call({ tool: TOOL, viec: 'Chạy test' } as never)
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  expect(spawned[0]?.slice(10)).toEqual(['--permission-mode', 'auto'])
+  const ro = ['--disallowedTools', 'Edit,Write,NotebookEdit', 'Bash(git stash *)', 'Bash(git checkout *)', 'Bash(git restore *)', 'Bash(git reset *)', 'Bash(git clean *)', '--permission-mode', 'auto']
+  expect(spawned[1]?.slice(10)).toEqual(ro)
+  expect(spawned[2]?.slice(10)).toEqual(ro)
+  expect(lastInputs[0]).toBe('Sửa')
+  expect(lastInputs[1]?.startsWith('[CHỈ ĐỌC]')).toBe(true)
+  expect(lastInputs[1]).toContain('Chạy test')
+  for (const a of spawned) expect(a.join(' ')).not.toMatch(/bypassPermissions|dangerously/)
+})
+
+test('workerPermission=acceptEdits giữ hành vi cũ', { options: { workerPermission: 'acceptEdits' } }, async ($, on) => {
+  treeBase(on, false)
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
+  await $.tool.call({ tool: TOOL, viec: 'Sửa', cho_sua: true } as never)
+  await $.tool.call({ tool: TOOL, viec: 'Đọc' } as never)
+  expect(spawned[0]?.slice(10)).toEqual(['--permission-mode', 'acceptEdits'])
+  expect(spawned[1]?.slice(10)).toEqual([])
+})
+
+test('workerPermission lạ thì về auto', { options: { workerPermission: 'bypassPermissions' } }, async ($, on) => {
+  treeBase(on, false)
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
+  await $.tool.call({ tool: TOOL, viec: 'Sửa', cho_sua: true } as never)
+  expect(spawned[0]?.slice(10)).toEqual(['--permission-mode', 'auto'])
+})
+
+const GUARD_ENV = { TEMP: 'C:\\Users\\u\\AppData\\Local\\Temp', USERPROFILE: 'C:\\Users\\u' }
+
+/** Bảng lệnh thật từ nhật ký phiên: các lệnh bị chặn nhầm trước 0.9.0 nay phải chạy. */
+const BASH_ALLOWED = [
+  "awk '(NR>=10 && NR<=40)' hooks/register.tsx",
+  "grep -oE '<path[^>]*>' icon.svg",
+  "grep -nE '(get|post|put|patch)\\(' src/api.ts",
+  'git commit -m "fix: x\n\nCo-Authored-By: Claude <noreply@anthropic.com>"',
+  "git commit -m \"$(cat <<'EOF'\nfeat: a -> b\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nEOF\n)\"",
+  "python - <<'EOF'\nimport json\nprint(1 if 3 > 2 else 0)\nEOF",
+  'rm -rf dist && mkdir -p build && mv a.txt b.txt && cp x y && touch z',
+  'git restore src/a.ts; git reset --hard; git stash; git rm old.ts; git mv a.ts b.ts',
+  'Remove-Item -Recurse -Force out; Move-Item a b',
+  'npm test > /dev/null 2>&1',
+  'echo lỗi >&2',
+  'dir 2>NUL',
+  'git diff | tee /tmp/diff.txt',
+  'echo hi > /tmp/a.ts',
+  'echo hi > "C:/Users/u/AppData/Local/Temp/claude/x/out.ts"',
+  'echo hi > $TEMP/x.ts',
+  'OUT=/tmp/r.ts; echo hi > $OUT',
+  'echo ghi chú >> notes.md',
+  'echo m > ~/.claude/projects/c--repo/memory/a.md',
+  'echo "a \\" > b"', // \" trong nháy kép là ký tự thoát: ">" vẫn nằm trong chuỗi
+  "echo 'a \\' && cat x", // nháy đơn không có thoát: chuỗi đóng ở dấu ' thứ hai
+]
+const BASH_BLOCKED = [
+  "printf 'x' > src/a.ts",
+  'echo hi > "C:/repo/src/a.ts"',
+  'echo hi > C:/Users/u/AppData/Local/Temp/../../../repo/src/a.ts',
+  'echo hi > /tmp/../repo/a.ts',
+  'echo x > $OUT',
+  'git diff | tee src/b.ts',
+  "sed -i 's/a/b/' src/a.ts",
+  "Set-Content -Path src/a.ts -Value 'x'",
+  'git apply fix.diff',
+  'patch -p1 < fix.diff',
+  'echo x >> hooks/notes.md',
+  'echo "a \\"" > src/a.ts', // nháy kép đóng sau \" : chuyển hướng thật ra file code
+  "echo 'a \\' > src/a.ts", // nháy đơn đóng ở \' : chuyển hướng thật
+]
+
+test('phiên chính: bảng lệnh Bash được phép / bị chặn (ví dụ thật, cả ".." thoát khỏi Temp)', async ($, on) => {
+  mock.env(on, GUARD_ENV)
+  on('tool.call', () => ({ result: {} as never }))
+  on('ui.status', () => ({ value: undefined }))
+  const run = (command: string) => $.tool.call({ tool: 'Bash', command } as never)
+  for (const c of BASH_ALLOWED) expect([c, (await run(c)).deny]).toEqual([c, undefined])
+  for (const c of BASH_BLOCKED) expect([c, String((await run(c)).deny ?? '').includes('giao_viec')]).toEqual([c, true])
+})
+
+test('phiên chính: Edit/Write vào Temp, memory, .md được phép và không đặt "chưa review"; .ts trong repo bị chặn', async ($, on) => {
+  mock.env(on, GUARD_ENV)
+  on('tool.call', () => ({ result: {} as never }))
+  on('tool.check', () => ({ decision: 'allow' as const }))
+  on('classic.Stop', () => ({}))
+  on('ui.status', () => ({ value: undefined }))
+  const edit = async (tool: string, file_path: string) => (await $.tool.call({ tool, file_path, old_string: 'x', new_string: 'y', content: 'x' } as never)).deny
+  expect(await edit('Write', 'C:\\Users\\u\\AppData\\Local\\Temp\\claude\\s\\scratch.ts')).toBeUndefined()
+  expect(await edit('Edit', 'C:/Users/u/.claude/projects/c--repo/memory/MEMORY.md')).toBeUndefined()
+  expect(await edit('Edit', 'C:/repo/docs/guide.md')).toBeUndefined()
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
+  expect(await edit('Edit', 'C:/repo/src/a.ts')).toContain('giao_viec')
+  expect(await edit('Write', 'C:/Users/u/AppData/Local/Temp/../../../repo/src/a.ts')).toContain('giao_viec')
+  expect((await $.tool.check({ tool: 'Write', input: { file_path: 'C:/Users/u/AppData/Local/Temp/x.ts' } } as never)).decision).toBe('allow')
+  expect((await $.tool.check({ tool: 'Write', input: { file_path: 'C:/repo/src/a.ts' } } as never)).decision).toBe('deny')
+})
+
+// ---- Chế độ AFK ----
+
+/** Đồng hồ của test AFK đang chạy: endTurn chờ các lời gọi bất đồng bộ (lời nhắc tự tiếp) xong rồi mới trả. */
+let afkClock: { settle: () => Promise<unknown> } | undefined
+
+/** Tầng nền cho test AFK: đồng hồ T0, ghi lại lời nhắc plugin gửi (`sent`) và context của tin nhắn (`ctx`), toast. */
+function afkBase(on: On, env: Record<string, string> = {}, opts: { cswap?: boolean } = {}) {
+  mock.env(on, env)
+  const clock = mock.clock(on, { now: T0 })
+  afkClock = clock
+  const sent: string[] = []
+  const ctx: (readonly string[] | undefined)[] = []
+  const toasts = toastsOf(on)
+  on('prompt.submit', (_$, e) => (sent.push(e.text), ctx.push(e.context), { text: e.text } as never))
+  on('turn.complete', () => ({ text: '' }))
+  on('tool.call', () => ({ result: {} as never }))
+  on('classic.Stop', () => ({}))
+  // countingCswap / countingWorker tự đăng ký store, ui.status, command.run.
+  if (!opts.cswap) {
+    mock.store(on, takeStore())
+    on('ui.status', () => ({ value: undefined }))
+    on('command.run', () => ({ text: '' }))
+  }
+  on('agent.spawn', (_$, e) => ({ model: 'claude-sonnet-5-5', agentId: `ag-${e.description}` }) as never)
+  return { clock, sent, ctx, toasts }
+}
+const cmd = async ($: { command: { run: (x: never) => Promise<unknown> } }, args: string) =>
+  String(((await $.command.run({ command: 'conductor', args } as never)) as { text?: unknown }).text ?? '')
+const endTurn = async ($: { turn: { complete: (x: never) => Promise<unknown> } }, reason = 'answer') => {
+  const result = await $.turn.complete({ reason, answer: 'x', durationMs: 1, isAborted: reason === 'aborted', turnId: 't' } as never)
+  await afkClock?.settle()
+  return result
+}
+const readTool = ($: { tool: { call: (x: never) => Promise<unknown> } }) => $.tool.call({ tool: 'Read', file_path: 'a.ts' } as never)
+const TOOL_AFK = 'mcp__conductor__afk_xong'
+
+test('AFK 3.1: /conductor afk đảo / on / off; pane có nút và dòng mờ; /conductor off tắt luôn AFK', async ($, on) => {
+  const { toasts, clock } = afkBase(on)
+  expect(await cmd($, 'afk')).toContain('AFK: BẬT')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^🌙 AFK: bật$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /AFK · đã chạy 0' · 0 lượt tự tiếp/ })).toBeDefined()
+  await ui.press({ key: 'afk-toggle' }) // bấm nút: tắt
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /^🌙 AFK: tắt$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /AFK đã dừng: người dùng tắt/ })).toBeDefined()
+  expect(toasts.some(t => t.includes('AFK đã tắt: người dùng tắt'))).toBe(true)
+  await ui.unmount()
+  expect(await cmd($, 'afk on')).toContain('AFK: BẬT')
+  expect(await cmd($, 'afk off')).toContain('AFK: TẮT')
+  await cmd($, 'afk on')
+  await cmd($, 'off')
+  expect(toasts.some(t => t.includes('/conductor off'))).toBe(true)
+  expect(await cmd($, 'afk on')).toContain('Điều phối đang tắt') // điều phối tắt thì không bật được AFK
+})
+
+test('AFK 3.2 + 3.5: tự tiếp sau mỗi lượt; lần đầu kèm AFK_RULES; còn code chưa review thì gộp vào cùng một lời nhắc', async ($, on) => {
+  const { sent } = afkBase(on)
+  await cmd($, 'afk on')
+  await endTurn($)
+  expect(sent.length).toBe(1)
+  expect(sent[0]).toContain('Tiếp tục phần còn lại')
+  expect(sent[0]).toContain('Người dùng đang VẮNG MẶT') // bật giữa chừng: lời nhắc tự tiếp đầu tiên mang AFK_RULES
+  expect(sent[0]).toContain('commit / push / merge / deploy')
+  await readTool($)
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never) // code bị sửa (subagent)
+  await endTurn($)
+  expect(sent.length).toBe(2) // một lời nhắc duy nhất, không gửi thêm nhắc review riêng
+  expect(sent[1]).toContain('Tiếp tục phần còn lại')
+  expect(sent[1]).toContain("loai='review'")
+  expect(sent[1]).not.toContain('Người dùng đang VẮNG MẶT')
+})
+
+test('AFK 3.2: tin nhắn người dùng gõ nhận AFK_RULES dạng context; lời nhắc của plugin và AFK tắt thì không', async ($, on) => {
+  const { ctx } = afkBase(on)
+  const typed = (text: string, kind: string) => $.prompt.submit({ text, origin: { kind }, wait: false } as never)
+  await typed('làm X', 'composer')
+  expect(ctx[0] ?? []).toEqual([])
+  await cmd($, 'afk on')
+  await typed('làm Y', 'composer')
+  expect((ctx[1] ?? []).some(c => c.includes('Người dùng đang VẮNG MẶT'))).toBe(true)
+  await typed('lời nhắc plugin', 'plugin')
+  expect((ctx[2] ?? []).some(c => c.includes('VẮNG MẶT'))).toBe(false)
+})
+
+test('AFK 3.3: AskUserQuestion ở phiên chính bị từ chối khi AFK bật, chạy bình thường khi tắt', async ($, on) => {
+  afkBase(on)
+  const ask = async () => ((await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)) as { deny?: string }).deny
+  expect(await ask()).toBeUndefined()
+  await cmd($, 'afk on')
+  expect(await ask()).toContain('cho_tra_loi')
+  await cmd($, 'afk off')
+  expect(await ask()).toBeUndefined()
+})
+
+test('AFK 3.4: afk_xong tắt AFK, toast, dặn báo cáo và liệt kê câu hỏi chờ; gọi khi đang tắt thì báo nhẹ', async ($, on) => {
+  const { sent, toasts } = afkBase(on)
+  await cmd($, 'afk on')
+  await $.tool.call({ tool: 'mcp__conductor__cho_tra_loi', them: ['Dùng thư viện A hay B? Đáp án: A (Khuyên dùng) / B'] } as never)
+  const r = textOf((await $.tool.call({ tool: TOOL_AFK, tom_tat: 'xong phần 1' } as never)) as never)
+  expect(r).toContain('Đã tắt AFK')
+  expect(r).toContain('AskUserQuestion')
+  expect(r).toContain('q1: Dùng thư viện A hay B?')
+  expect(toasts.some(t => t.includes('AFK đã tắt'))).toBe(true)
+  await endTurn($)
+  expect(sent.length).toBe(0) // đã tắt: không tự tiếp
+  expect(textOf((await $.tool.call({ tool: TOOL_AFK, tom_tat: 'x' } as never)) as never)).toContain('không bật')
+})
+
+test('AFK 3.5: còn subagent đang chạy thì không nhắc; bấm Stop thì tắt AFK và toast', async ($, on) => {
+  const { sent, toasts } = afkBase(on)
+  await cmd($, 'afk on')
+  await spawn($, 'tìm', 'conductor:search')
+  await endTurn($)
+  expect(sent.length).toBe(0)
+  await finish($, 'ag-tìm')
+  await endTurn($, 'aborted')
+  expect(toasts.some(t => t.includes('bấm Stop'))).toBe(true)
+  await endTurn($)
+  expect(sent.length).toBe(0)
+})
+
+test('AFK 3.6: hai lượt tự tiếp liền không gọi tool nào thì phanh; gọi tool thì đếm lại', async ($, on) => {
+  const { sent, toasts } = afkBase(on)
+  await cmd($, 'afk on')
+  await endTurn($) // lượt của người dùng → tự tiếp lần 1
+  await endTurn($) // tự tiếp 1 không gọi tool → rỗi 1, tự tiếp lần 2
+  await readTool($)
+  await endTurn($) // có gọi tool → đếm lại, tự tiếp lần 3
+  await endTurn($) // rỗi 1 → tự tiếp lần 4
+  expect(sent.length).toBe(4)
+  await endTurn($) // rỗi 2 → phanh
+  expect(sent.length).toBe(4)
+  expect(toasts.some(t => t.includes('hai lượt tự tiếp liền không gọi tool nào'))).toBe(true)
+})
+
+test('AFK 3.6: quá afkMaxHours thì tắt; tin nhắn thường không tắt AFK', { options: { afkMaxHours: 1 } }, async ($, on) => {
+  const { sent, toasts, clock } = afkBase(on)
+  await cmd($, 'afk on')
+  await $.prompt.submit({ text: 'thêm yêu cầu', origin: { kind: 'composer' }, wait: false } as never)
+  await endTurn($)
+  expect(sent.length).toBe(2) // tin nhắn gõ + một lời nhắc tự tiếp: AFK vẫn bật
+  await clock.advance(61 * 60_000)
+  await endTurn($)
+  expect(sent.length).toBe(2)
+  expect(toasts.some(t => t.includes('quá 1 giờ'))).toBe(true)
+})
+
+test('AFK 3.7: hết quota thì không dặn hỏi, chờ tới giờ đặt lại + 1 phút rồi tự tiếp đúng một lần', async ($, on) => {
+  const { sent } = afkBase(on, {}, { cswap: true })
+  const reset = new Date(T0 + 30 * 60_000).toISOString()
+  const list = JSON.stringify({
+    schemaVersion: 1,
+    accounts: [
+      { number: 2, active: true, usageStatus: 'ok', usage: { fiveHour: { pct: 100, resetsAt: reset }, sevenDay: { pct: 10 } } },
+      { number: 3, active: false, usageStatus: 'ok', usage: { fiveHour: { pct: 100, resetsAt: reset }, sevenDay: { pct: 10 } } },
+    ],
+  })
+  countingWorker(on, list)
+  stubSession(on)
+  await startSession($)
+  await cmd($, 'afk on')
+  const t = textOf((await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe' } as never)) as never)
+  expect(t).toContain('[AFK]')
+  expect(t).toContain('tự gọi tiếp lúc 17:31') // 10:30Z + 1 phút = 17:31 giờ Việt Nam
+  expect(t).not.toContain('AskUserQuestion')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /AFK · chờ quota tới 17:31/ })).toBeDefined()
+  await ui.unmount()
+  const before = sent.length
+  await endTurn($) // đang chờ: không tự tiếp, không tính lượt rỗi
+  expect(sent.length).toBe(before)
+})
+
+test('AFK 3.7: nhịp mỗi phút tự tiếp đúng một lần khi hết giờ chờ', async ($, on) => {
+  const { sent, clock } = afkBase(on, {}, { cswap: true })
+  const reset = new Date(T0 + 10 * 60_000).toISOString()
+  const list = JSON.stringify({
+    schemaVersion: 1,
+    accounts: [{ number: 3, active: false, usageStatus: 'ok', usage: { fiveHour: { pct: 100, resetsAt: reset }, sevenDay: { pct: 10 } } }],
+  })
+  countingWorker(on, list)
+  stubSession(on)
+  await startSession($)
+  await cmd($, 'afk on')
+  await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe' } as never) // chờ tới T0 + 11 phút
+  await clock.advance(10 * 60_000)
+  expect(sent.length).toBe(0)
+  await clock.advance(2 * 60_000)
+  expect(sent.length).toBe(1)
+  expect(sent[0]).toContain('Tiếp tục phần còn lại')
+  await clock.advance(5 * 60_000)
+  expect(sent.length).toBe(1) // đúng một lần
+})
+
+test('AFK 3.7: lượt lỗi khi tài khoản active hết quota thì chờ; lỗi khác thử lại 1 / 5 / 15 phút rồi tắt', async ($, on) => {
+  presetStore = sharedQuota({
+    accounts: [{ number: 2, active: true, status: 'ok', hasUsage: true, h5: 100, h5Reset: new Date(T0 + 20 * 60_000).toISOString(), d7: 10 }],
+  })
+  const { sent } = afkBase(on, {}, { cswap: true })
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  await status($) // nạp bản quota chung vào atom
+  await cmd($, 'afk on')
+  await endTurn($, 'error')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /AFK · chờ quota tới 17:21/ })).toBeDefined()
+  await ui.unmount()
+  expect(sent.length).toBe(0)
+})
+
+test('AFK 3.7: lỗi không do quota: thử lại sau 1, 5, 15 phút rồi tắt AFK', async ($, on) => {
+  const { sent, toasts } = afkBase(on)
+  await cmd($, 'afk on')
+  await endTurn($, 'error')
+  await endTurn($, 'error')
+  await endTurn($, 'error')
+  expect(toasts.some(t => t.includes('AFK đã tắt'))).toBe(false)
+  await endTurn($, 'error')
+  expect(toasts.some(t => t.includes('lượt lỗi 4 lần liền'))).toBe(true)
+  expect(sent.length).toBe(0)
+})
+
+test('AFK 3.8: phiên worker không chịu ảnh hưởng (không tự tiếp, không chặn AskUserQuestion)', async ($, on) => {
+  const { sent } = afkBase(on, { CONDUCTOR_WORKER: '1' })
+  await cmd($, 'afk on')
+  await endTurn($)
+  expect(sent.length).toBe(0)
+  expect(((await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)) as { deny?: string }).deny).toBeUndefined()
+})
+
+// ---- Sửa sau review 0.9.0 ----
+
+const PS_ALLOWED = [
+  'Get-ChildItem | Where-Object { $_.Length -gt 100 }',
+  'Get-Content a.ts | ForEach-Object { $_ } > $null',
+  'npm test 2>$null',
+  '$out = "$env:TEMP\\x.ts"; \'x\' | Out-File $out',
+  "Set-Content -Path C:\\Users\\u\\AppData\\Local\\Temp\\a.ts -Value 'x'",
+  "[IO.File]::WriteAllText(\"$env:TEMP\\a.ts\", 'x')",
+  '[IO.File]::WriteAllText($p, \'x\')', // đích không phải chuỗi viết thẳng: không bắt
+  'Write-Output "a `" > b"', // backtick thoát dấu nháy: ">" vẫn trong chuỗi
+  "Set-Content -Encoding utf8 notes.md -Value 'x'", // mục 8: utf8 là giá trị của -Encoding, không phải đích
+  "'x' | Out-File -Width 200 -FilePath notes.md",
+]
+const PS_BLOCKED = [
+  "'x' > src\\a.ts",
+  "Set-Content src/a.ts 'x'",
+  "Set-Content -Encoding utf8 -Value 'x' src/a.ts",
+  "Add-Content -Value 'x' -Path C:\\repo\\src\\a.ts",
+  'Get-Process | Out-File -Width 200 C:\\repo\\out.ts',
+  "[IO.File]::WriteAllText('C:\\repo\\src\\a.ts', 'x')",
+  "[System.IO.File]::AppendAllText(\"src/a.ts\", 'x')",
+  "$out = 'C:\\repo\\a.ts'; 'x' > $out",
+  'Get-ChildItem | ForEach-Object { $_.Name >> list.ts }',
+]
+
+test('mục 1 + 8: tool PowerShell ở phiên chính dùng cùng chốt ghi (cú pháp PowerShell); subagent không chặn', async ($, on) => {
+  mock.env(on, GUARD_ENV)
+  on('tool.call', () => ({ result: {} as never }))
+  on('ui.status', () => ({ value: undefined }))
+  const run = (command: string, agentId?: string) => $.tool.call({ tool: 'PowerShell', command, ...(agentId ? { agentId } : {}) } as never)
+  for (const c of PS_ALLOWED) expect([c, (await run(c)).deny]).toEqual([c, undefined])
+  for (const c of PS_BLOCKED) expect([c, String((await run(c)).deny ?? '').includes('giao_viec')]).toEqual([c, true])
+  expect((await run("'x' > src\\a.ts", 'a1')).deny).toBeUndefined()
+})
+
+test('mục 11: git apply --check / --stat / --numstat không chặn; git apply thường vẫn chặn', async ($, on) => {
+  mock.env(on, GUARD_ENV)
+  on('tool.call', () => ({ result: {} as never }))
+  on('ui.status', () => ({ value: undefined }))
+  const run = (command: string) => $.tool.call({ tool: 'Bash', command } as never)
+  for (const c of ['git apply --check fix.diff', 'git apply --stat fix.diff', 'git apply --numstat fix.diff']) expect([c, (await run(c)).deny]).toEqual([c, undefined])
+  expect((await run('git apply fix.diff')).deny).toContain('giao_viec')
+  expect((await run('git apply --check --apply fix.diff')).deny).toContain('giao_viec')
+})
+
+test('mục 2: đang trong lượt thì nhịp phút không tự tiếp; hết lượt mà đã qua giờ chờ thì gửi đúng một lời nhắc; reload đặt cờ về false', async ($, on) => {
+  const { sent, clock } = afkBase(on, {}, { cswap: true })
+  const reset = new Date(T0 + 10 * 60_000).toISOString()
+  const list = JSON.stringify({
+    schemaVersion: 1,
+    accounts: [{ number: 3, active: false, usageStatus: 'ok', usage: { fiveHour: { pct: 100, resetsAt: reset }, sevenDay: { pct: 10 } } }],
+  })
+  countingWorker(on, list)
+  stubSession(on)
+  await startSession($)
+  await cmd($, 'afk on')
+  await $.prompt.submit({ text: 'làm X', origin: { kind: 'composer' }, wait: false } as never) // lượt đang chạy
+  await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe' } as never) // hết quota: chờ tới T0 + 11 phút
+  await clock.advance(13 * 60_000)
+  expect(sent.length).toBe(1) // chỉ tin nhắn gõ; nhịp phút không gửi khi đang trong lượt
+  await endTurn($)
+  expect(sent.length).toBe(2)
+  await clock.advance(5 * 60_000)
+  expect(sent.length).toBe(2) // đúng một lời nhắc
+})
+
+test('mục 2: session.start (reload) đặt cờ đang trong lượt về false để nhịp phút chạy lại', async ($, on) => {
+  const { sent, clock } = afkBase(on, {}, { cswap: true })
+  const reset = new Date(T0 + 10 * 60_000).toISOString()
+  const list = JSON.stringify({
+    schemaVersion: 1,
+    accounts: [{ number: 3, active: false, usageStatus: 'ok', usage: { fiveHour: { pct: 100, resetsAt: reset }, sevenDay: { pct: 10 } } }],
+  })
+  countingWorker(on, list)
+  stubSession(on)
+  await startSession($)
+  await cmd($, 'afk on')
+  await $.prompt.submit({ text: 'làm X', origin: { kind: 'composer' }, wait: false } as never)
+  await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe' } as never)
+  await clock.advance(12 * 60_000)
+  expect(sent.length).toBe(1)
+  await startSession($) // reload: lượt cũ đã bị cắt
+  await clock.advance(60_000)
+  expect(sent.length).toBe(2)
+  expect(sent[1]).toContain('Tiếp tục phần còn lại')
+})
+
+test('mục 3a: gửi lời nhắc tự tiếp lỗi thì thử lại sau 1 / 5 / 15 phút rồi tắt AFK kèm lý do', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  afkClock = clock
+  const toasts = toastsOf(on)
+  let tries = 0
+  on('prompt.submit', (_$, e) => {
+    if (e.text.includes('Tiếp tục phần còn lại')) {
+      tries++
+      throw new Error('gửi lỗi')
+    }
+    return { text: e.text } as never
+  })
+  on('turn.complete', () => ({ text: '' }))
+  on('tool.call', () => ({ result: {} as never }))
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubSession(on)
+  await startSession($)
+  await cmd($, 'afk on')
+  await endTurn($)
+  await clock.settle()
+  expect(tries).toBe(1)
+  for (let i = 0; i < 30; i++) await clock.advance(60_000)
+  expect(tries).toBe(4)
+  expect(toasts.some(t => t.includes('gửi lời nhắc tự tiếp lỗi 4 lần liền'))).toBe(true)
+})
+
+test('mục 3b: còn subagent khi hết lượt, subagent xong mà không có lượt mới thì tới mốc 10 phút tự tiếp', async ($, on) => {
+  const { sent, clock } = afkBase(on, {}, { cswap: true })
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubSession(on)
+  await startSession($)
+  await cmd($, 'afk on')
+  await spawn($, 'tìm', 'conductor:search')
+  await endTurn($)
+  expect(sent.length).toBe(0)
+  await clock.advance(5 * 60_000)
+  await finish($, 'ag-tìm') // xong nhưng engine không mở lượt mới
+  await clock.advance(4 * 60_000)
+  expect(sent.length).toBe(0)
+  await clock.advance(2 * 60_000)
+  expect(sent.length).toBe(1)
+  expect(sent[0]).toContain('Tiếp tục phần còn lại')
+})
+
+test('mục 3b: subagent còn chạy thì mốc dự phòng gia hạn, tối đa 60 phút rồi tự tiếp', async ($, on) => {
+  const { sent, clock } = afkBase(on, {}, { cswap: true })
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubSession(on)
+  await startSession($)
+  await cmd($, 'afk on')
+  await spawn($, 'dài', 'conductor:coder')
+  await endTurn($)
+  for (let i = 0; i < 58; i++) await clock.advance(60_000)
+  expect(sent.length).toBe(0)
+  for (let i = 0; i < 3; i++) await clock.advance(60_000)
+  expect(sent.length).toBe(1)
+})
+
+test('mục 4: ba lượt tự tiếp liền giao việc không thành công thì tắt AFK; lượt làm bằng tool khác hoặc có việc xong thì đếm lại', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  afkClock = clock
+  const sent: string[] = []
+  const toasts = toastsOf(on)
+  on('prompt.submit', (_$, e) => (sent.push(e.text), { text: e.text } as never))
+  on('turn.complete', () => ({ text: '' }))
+  on('tool.call', (_$, e) => (String((e as { prompt?: unknown }).prompt ?? '').includes('hỏng') ? { result: 'lỗi', isError: true } : { result: {} }) as never)
+  mock.store(on)
+  on('ui.status', () => ({ value: undefined }))
+  on('command.run', () => ({ text: '' }))
+  on('agent.spawn', (_$, e) => ({ model: 'claude-sonnet-5-5', agentId: `ag-${e.description}` }) as never)
+  const agent = (prompt: string) => $.tool.call({ tool: 'Agent', subagent_type: 'conductor:coder', prompt, description: 'd' } as never)
+  const failTurn = async () => {
+    await agent('hỏng')
+    await endTurn($)
+  }
+  const off = () => toasts.some(t => t.includes('không việc nào thành công'))
+  await cmd($, 'afk on')
+  await endTurn($) // lượt người dùng → tự tiếp 1
+  await failTurn()
+  await failTurn()
+  await readTool($)
+  await endTurn($) // làm bằng tool khác: về 0
+  await failTurn()
+  await failTurn()
+  await agent('hỏng')
+  await agent('ok') // có một việc xong: về 0
+  await endTurn($)
+  await failTurn()
+  await failTurn()
+  expect(off()).toBe(false)
+  const before = sent.length
+  await failTurn()
+  expect(off()).toBe(true)
+  expect(sent.length).toBe(before)
+})
+
+test('mục 5: AFK bật thì classic.Stop cho qua dù còn code chưa review', async ($, on) => {
+  afkBase(on)
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
+  await cmd($, 'afk on')
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
+})
+
+const acc = (o: Partial<QuotaAccount> & { number: number }): QuotaAccount => ({ active: false, status: 'ok', hasUsage: true, ...o }) as QuotaAccount
+
+test('mục 6: measureTarget chỉ chuyển tài khoản khi active có giờ đặt lại 7 ngày ở tương lai và lệch hẳn', async () => {
+  const other = acc({ number: 3, d7Reset: '2026-12-18T00:00:00.000Z' })
+  const live = { d7: { pct: 5, reset: '2026-12-18T00:01:00Z' } }
+  expect(measureTarget([acc({ number: 2, active: true }), other], live, T0)).toBe(2) // active thiếu d7Reset
+  expect(measureTarget([acc({ number: 2, active: true, d7Reset: '2026-12-10T00:00:00Z' }), other], live, T0)).toBe(2) // đã qua
+  expect(measureTarget([acc({ number: 2, active: true, d7Reset: '2026-12-20T00:00:00Z' }), other], live, T0)).toBe(3)
+  expect(measureTarget([acc({ number: 2, active: true, d7Reset: '2026-12-18T00:02:00Z' }), other], live, T0)).toBe(2) // khớp active
+})
+
+test('mục 7: số trực tiếp 100% không giờ đặt lại chỉ hiệu lực 15 phút; keepNewerLive không giữ khi có số cswap mới', async () => {
+  const fresh = acc({ number: 2, h5: 100, h5At: T0 - 10 * 60_000, d7: 20 })
+  expect(effective(fresh, T0).h5).toBe(100)
+  const stale = acc({ number: 2, h5: 100, h5At: T0 - 16 * 60_000, d7: 20 })
+  expect(effective(stale, T0).h5).toBeUndefined()
+  expect(effective(stale, T0).d7).toBe(20)
+  // Có giờ đặt lại (ở tương lai) thì giữ dù đo lâu.
+  expect(effective(acc({ number: 2, h5: 100, h5At: T0 - 60 * 60_000, h5Reset: '2026-12-15T12:00:00Z' }), T0).h5).toBe(100)
+  const row = acc({ number: 2, h5: 40, d7: 20, usageAt: T0 - 60_000 })
+  expect(keepNewerLive(row, acc({ number: 2, h5: 100, h5At: T0 })).h5).toBe(40)
+  expect(keepNewerLive(row, acc({ number: 2, h5: 100, h5At: T0, h5Reset: '2026-12-15T12:00:00Z' })).h5).toBe(100)
+  expect(keepNewerLive(row, acc({ number: 2, h5: 60, h5At: T0 })).h5).toBe(60)
+})
+
+test('mục 12: thiếu một cửa sổ thì hiện "?", không coi là hết, xếp sau tài khoản đủ số', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = sharedQuota({
+    accounts: [
+      { number: 2, active: false, email: 'a@example.com', status: 'ok', hasUsage: true, h5: 10 },
+      { number: 3, active: true, status: 'ok', hasUsage: true, h5: 100, h5Reset: '2026-12-15T12:00:00Z' },
+      { number: 4, active: false, status: 'ok', hasUsage: true, h5: 50, d7: 50 },
+    ],
+  })
+  const { spawned } = countingWorker(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '4']) // đủ số xếp trước dù điểm cao hơn
+  expect(await statusText($)).toContain('5 giờ 10%, 7 ngày ?%')
+})
+
+test('mục 12: chỉ còn tài khoản thiếu một cửa sổ thì vẫn giao; cửa sổ có số >= 100 mới là hết', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on, { now: T0 })
+  presetStore = sharedQuota({
+    accounts: [
+      { number: 2, active: false, email: 'a@example.com', status: 'ok', hasUsage: true, h5: 10 },
+      { number: 3, active: true, status: 'ok', hasUsage: true, h5: 100, h5Reset: '2026-12-15T12:00:00Z' },
+    ],
+  })
+  const { spawned } = countingWorker(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'x', muc: 'nhe', cho_sua: false } as never))
+  expect(spawned[0]?.slice(0, 3)).toEqual(['cswap', 'run', '2'])
+  expect(t).toContain('5 giờ 10%, 7 ngày ?%')
+})
+
+test('mục 12: số trực tiếp của một cửa sổ không làm cửa sổ kia trông như mới đo (usageAt giữ nguyên)', async () => {
+  const cur = acc({ number: 2, h5: 5, d7: 20, usageAt: T0 - 3 * 3_600_000 })
+  const next = applyLive([cur], 2, { h5: { pct: 7 } }, T0)?.[0]
+  expect(next?.usageAt).toBe(T0 - 3 * 3_600_000)
+  expect(next?.h5At).toBe(T0)
+  expect(next?.d7At).toBeUndefined()
+})
+
+test('mục 9: mọi việc chỉ đọc nhận cùng câu dặn (không git stash / checkout…, file tạm ở thư mục tạm) và chặn cứng lệnh git', async ($, on) => {
+  treeBase(on, false)
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
+  for (const loai of ['review', 'tra-cuu', 'y-kien', 'lam']) await $.tool.call({ tool: TOOL, loai, viec: 'v' } as never)
+  await $.tool.call({ tool: TOOL, viec: 'sửa', cho_sua: true } as never)
+  for (const i of [0, 1, 2, 3]) {
+    expect(lastInputs[i]).toContain('KHÔNG git stash / checkout / restore / reset / clean / commit')
+    expect(lastInputs[i]).toContain('kể cả qua Bash / PowerShell')
+    expect(lastInputs[i]).toContain('file tạm chỉ đặt trong thư mục tạm')
+    expect(spawned[i]).toContain('Bash(git stash *)')
+    expect(spawned[i]).toContain('Bash(git clean *)')
+  }
+  expect(spawned[4]).not.toContain('Bash(git stash *)')
+})
+
+// ---- Sửa AFK kẹt cờ inTurn + chốt PowerShell ----
+
+/** Dựng AFK bật với prompt.submit giả: 'chặn' trả drop, còn lại cho qua. */
+async function afkSubmitBase($: Parameters<Parameters<typeof test>[1]>[0], on: On) {
+  mock.env(on, {})
+  const clock = mock.clock(on, { now: T0 })
+  afkClock = clock
+  const sent: string[] = []
+  on('prompt.submit', (_$, e) => {
+    sent.push(e.text)
+    if (e.text === 'chặn') return { drop: 'từ chối' } as never
+    return { text: e.text } as never
+  })
+  on('turn.complete', () => ({ text: '' }))
+  on('tool.call', () => ({ result: {} as never }))
+  on('classic.Stop', () => ({}))
+  on('agent.spawn', (_$, e) => ({ model: 'claude-sonnet-5-5', agentId: `ag-${e.description}` }) as never)
+  countingCswap(on, ACCOUNTS({ h5: 10, d7: 10 }))
+  stubSession(on)
+  await startSession($)
+  await cmd($, 'afk on')
+  return { sent, clock }
+}
+const submitAs = ($: { prompt: { submit: (x: never) => Promise<unknown> } }, text: string) =>
+  $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false } as never).catch(() => undefined)
+
+test('mục A1: prompt.submit bị chặn (drop) thì cờ inTurn về giá trị cũ; trước đó rảnh thì đặt mốc dự phòng 10 phút', async ($, on) => {
+  const { sent, clock } = await afkSubmitBase($, on)
+  await submitAs($, 'chặn')
+  await clock.settle()
+  expect(sent.length).toBe(1)
+  await clock.advance(9 * 60_000)
+  expect(sent.length).toBe(1)
+  await clock.advance(2 * 60_000)
+  expect(sent.length).toBe(2)
+  expect(sent[1]).toContain('Tiếp tục phần còn lại')
+})
+
+test('mục A1: đang trong lượt mà một lời nhắc khác bị chặn thì cờ vẫn true, không đặt mốc dự phòng', async ($, on) => {
+  const { sent, clock } = await afkSubmitBase($, on)
+  await submitAs($, 'làm X')
+  await submitAs($, 'chặn')
+  await clock.advance(15 * 60_000)
+  expect(sent).toEqual(['làm X', 'chặn']) // lượt thật vẫn đang chạy: không tự tiếp chồng
+})
+
+test('mục A2: inTurn kẹt quá 60 phút mà không còn nút chạy thì xoá cờ và tự tiếp; có hoạt động thì tính lại từ mốc đó', async ($, on) => {
+  const { sent, clock } = await afkSubmitBase($, on)
+  await submitAs($, 'làm X')
+  await clock.advance(59 * 60_000)
+  expect(sent.length).toBe(1)
+  await clock.advance(3 * 60_000)
+  expect(sent.length).toBe(2)
+  expect(sent[1]).toContain('Tiếp tục phần còn lại')
+  await endTurn($)
+  await submitAs($, 'làm Y')
+  await clock.advance(50 * 60_000)
+  await readTool($) // gọi tool: activeAt mới
+  await clock.advance(50 * 60_000)
+  const n = sent.length
+  await clock.advance(5 * 60_000)
+  expect(sent.length).toBe(n) // mới 55 phút từ lần gọi tool
+  await clock.advance(10 * 60_000)
+  expect(sent.length).toBe(n + 1)
+})
+
+test('mục A2: inTurn quá 60 phút nhưng còn nút đang chạy (worker dài) thì không đụng', async ($, on) => {
+  const { sent, clock } = await afkSubmitBase($, on)
+  await submitAs($, 'làm X')
+  await spawn($, 'tìm', 'conductor:search')
+  await clock.advance(80 * 60_000)
+  expect(sent.length).toBe(1)
+})
+
+test('mục A3: reason lạ ở turn.complete phiên chính: không gửi ngay, xoá inTurn, tới mốc 10 phút thì tự tiếp', async ($, on) => {
+  const { sent, clock } = await afkSubmitBase($, on)
+  await submitAs($, 'làm X')
+  await endTurn($, 'max_tokens')
+  expect(sent.length).toBe(1)
+  await clock.advance(9 * 60_000)
+  expect(sent.length).toBe(1)
+  await clock.advance(2 * 60_000)
+  expect(sent.length).toBe(2)
+  expect(sent[1]).toContain('Tiếp tục phần còn lại')
+})
+
+/** Chạy lệnh PowerShell qua tool.call ở phiên chính; trả true nếu bị chặn (lời từ chối nhắc giao_viec). */
+async function psBlocked($: { tool: { call: (x: never) => Promise<{ deny?: unknown }> } }, command: string): Promise<[string, boolean]> {
+  const r = await $.tool.call({ tool: 'PowerShell', command } as never)
+  return [command, String(r.deny ?? '').includes('giao_viec')]
+}
+const psGuardBase = (on: On) => {
+  mock.env(on, GUARD_ENV)
+  on('tool.call', () => ({ result: {} as never }))
+  on('ui.status', () => ({ value: undefined }))
+}
+
+test('mục B1: vế phải là lệnh không nuốt tên lệnh; Join-Path đơn giản được hiểu', async ($, on) => {
+  psGuardBase(on)
+  const allowed = ["$t = Join-Path $env:TEMP 'a'; Set-Content $t 'x'", "$p = $env:TEMP; $q = Join-Path $p 'a.ts'; Set-Content $q 'x'"]
+  const blocked = [
+    "$null = Set-Content src/a.ts 'x'",
+    '$r = Out-File x.ts',
+    '$r=Out-File x.ts',
+    "$t = Join-Path 'C:\\repo' 'a.ts'; Set-Content $t 'x'",
+    "$t = Join-Path $env:TEMP $name; Set-Content $t 'x'",
+  ]
+  for (const c of allowed) expect(await psBlocked($, c)).toEqual([c, false])
+  for (const c of blocked) expect(await psBlocked($, c)).toEqual([c, true])
+})
+
+test('mục B2: backtick rồi xuống dòng (\\n và \\r\\n) là nối dòng', async ($, on) => {
+  psGuardBase(on)
+  for (const c of ["Set-Content `\n  notes.md 'x'", "Set-Content `\r\n  notes.md 'x'"]) expect(await psBlocked($, c)).toEqual([c, false])
+  for (const c of ["Set-Content `\n  src/a.ts 'x'", "Set-Content `\r\n  src/a.ts 'x'"]) expect(await psBlocked($, c)).toEqual([c, true])
+})
+
+test('mục B3: -ErrorAction / -ea / -ErrorVariable / -OutVariable / -WarningAction có giá trị; -WhatIf / -Confirm / -Force / -NoNewline / -Append là cờ bật/tắt', async ($, on) => {
+  psGuardBase(on)
+  const allowed = [
+    "Set-Content -ErrorAction Stop notes.md 'x'",
+    "Set-Content -ea Stop -ErrorVariable ev notes.md 'x'",
+    'Out-File -OutVariable o -WarningAction SilentlyContinue notes.md',
+    "Set-Content -NoNewline -Force notes.md 'x'",
+    "Add-Content -Append -WhatIf -Confirm notes.md 'x'",
+  ]
+  const blocked = [
+    "Set-Content -ErrorAction Stop src/a.ts 'x'",
+    "Set-Content -ea Stop -OutVariable o src/a.ts 'x'",
+    "Add-Content -Force -NoNewline src/a.ts 'x'",
+    'Out-File -Append -WhatIf -Confirm src/a.ts',
+  ]
+  for (const c of allowed) expect(await psBlocked($, c)).toEqual([c, false])
+  for (const c of blocked) expect(await psBlocked($, c)).toEqual([c, true])
 })

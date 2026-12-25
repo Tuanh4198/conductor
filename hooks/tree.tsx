@@ -1,8 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Hook } from 'claude-code'
 
-import type { ConductorJob, ConductorNode, ConductorQuestion, ConductorStep, ConductorTodo, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import type { AfkState, ConductorJob, ConductorNode, ConductorQuestion, ConductorStep, ConductorTodo, PrioLevel, PrioMap, QuotaAccount } from '../types'
 import { KIND_LABEL, fmtAgo, jobEnd, mutateJobs, readJobs, sameDir, withTimeout } from './journal.tsx'
+import { cmpPcts, effective, fmtIso, measuredAt } from './quota.tsx'
 
 type RenderEvent = Parameters<Hook<'ui.render'>>[1]
 
@@ -36,6 +37,17 @@ export const quotaErr = atom({ plugin: 'conductor', key: 'quotaErr' } as const, 
 export const quotaBusy = atom({ plugin: 'conductor', key: 'quotaBusy' } as const, false)
 export const quotaRetryAt = atom({ plugin: 'conductor', key: 'quotaRetryAt' } as const, 0)
 export const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
+// Cùng địa chỉ với atom trong register.tsx (nơi ghi); ở đây chỉ đọc để vẽ nút và dòng trạng thái AFK.
+const afk = atom({ plugin: 'conductor', key: 'afk' } as const, { on: false, startedAt: 0, turns: 0, idleTurns: 0, waitUntil: 0 } as AfkState, { shape: 'afk-1' })
+
+/** Dòng mờ dưới hàng nút: AFK bật → đã chạy bao lâu, số lượt tự tiếp, hoặc "chờ quota tới HH:mm"; tắt có lý do → lý do dừng. */
+export function afkText(s: AfkState, now: number): string {
+  if (!s.on) return s.reason ? `AFK đã dừng: ${s.reason}` : ''
+  if (s.waitUntil > now) return `AFK · chờ quota tới ${fmtHm(s.waitUntil)}`
+  const mins = Math.max(0, Math.floor((now - s.startedAt) / 60_000))
+  const ran = mins < 60 ? `${mins}'` : `${Math.floor(mins / 60)}h${String(mins % 60).padStart(2, '0')}`
+  return `AFK · đã chạy ${ran} · ${s.turns} lượt tự tiếp`
+}
 
 /** Khoá `$.store` giữ mức ưu tiên tài khoản (bền qua các phiên). */
 export const PRIO_KEY = 'priority'
@@ -295,16 +307,6 @@ function fmtDuration(ms: number): string {
   return m < 60 ? `${m}'${String(s % 60).padStart(2, '0')}` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}`
 }
 
-/** Giờ Việt Nam (UTC+7): HH:mm, thêm DD/MM khi cách `now` hơn 24 giờ. */
-function fmtReset(iso: string | undefined, now: number): string {
-  const ms = iso ? Date.parse(iso) : NaN
-  if (!Number.isFinite(ms)) return ''
-  const d = new Date(ms + 7 * 3_600_000)
-  const p = (n: number) => String(n).padStart(2, '0')
-  const hm = `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`
-  return ms - now > 24 * 3_600_000 ? `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)} ${hm}` : hm
-}
-
 /** Giờ Việt Nam (UTC+7) của một mốc ms: HH:mm. */
 export function fmtHm(ms: number): string {
   const d = new Date(ms + 7 * 3_600_000)
@@ -371,7 +373,7 @@ const MAX_TODO_LINES = 8
 export async function renderPane(
   $: EngineInterface,
   e: RenderEvent,
-  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void; onUpdate: () => void; onReload: () => void },
+  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void; onUpdate: () => void; onReload: () => void; onAfk: () => void },
 ) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const t = await read($, tree)
@@ -390,6 +392,10 @@ export async function renderPane(
   const clipsRail = e.surface === 'terminal' || e.surface === 'desktop'
   await read($, tick) // đăng ký vẽ lại theo nhịp (việc đang chạy, mỗi phút để "X' trước" tăng)
   const now = await $.clock.now()
+  // "cập nhật X' trước" theo số đo mới nhất (cswap hoặc trực tiếp).
+  const newest = Math.max(at, ...accs.map(measuredAt))
+  const afkState = await read($, afk)
+  const afkLine = afkText(afkState, now)
   // Việc trước đó của thư mục hiện tại (nhật ký ở $.store, không tự báo vẽ lại: ghi xong thì tăng `tick`).
   const cwd = await $.session.cwd().catch(() => '')
   const mine = (await readJobs($)).filter(j => sameDir(j.cwd, cwd) && !j.hidden)
@@ -580,6 +586,11 @@ export async function renderPane(
           <Text dimColor>{`${runningCount} chạy · ${counts.length} việc${cur ? ` · v${cur}` : ''}`}</Text>
         </Box>
         <Box key="toolbar" flexDirection="row" flexWrap="wrap" columnGap={2} flexShrink={0}>
+          <Button key="afk-toggle" plain onPress={quotaOpts.onAfk}>
+            <Text color={afkState.on ? 'claude' : undefined} dimColor={!afkState.on} bold={afkState.on}>
+              {afkState.on ? '🌙 AFK: bật' : '🌙 AFK: tắt'}
+            </Text>
+          </Button>
           <Button key="expand-all" plain onPress={() => void expandAll()}>
             <Text dimColor>▾ Mở hết</Text>
           </Button>
@@ -606,10 +617,15 @@ export async function renderPane(
             )
           )}
         </Box>
+        {afkLine && (
+          <Text key="afk-line" dimColor wrap="truncate-end">
+            {afkLine}
+          </Text>
+        )}
       </Box>
       <Box flexDirection="row" flexShrink={0} marginTop={1}>
         <Text dimColor wrap="truncate-end">
-          {`TÀI KHOẢN · ${busy ? 'đang đọc…' : at > 0 ? `cập nhật ${Math.max(0, Math.floor((now - at) / 60_000))}' trước` : 'chưa đọc'}${retryAt > now ? ` · dữ liệu cũ · thử lại ${fmtHm(retryAt)}` : ''} `}
+          {`TÀI KHOẢN · ${busy ? 'đang đọc…' : newest > 0 ? `cập nhật ${Math.max(0, Math.floor((now - newest) / 60_000))}' trước` : 'chưa đọc'}${retryAt > now ? ` · dữ liệu cũ · thử lại ${fmtHm(retryAt)}` : ''} `}
         </Text>
         <Button key="quota-refresh" plain onPress={quotaOpts.onRefresh}>
           <Text color="suggestion">↻</Text>
@@ -617,18 +633,24 @@ export async function renderPane(
       </Box>
       {/* Bảng tài khoản trên ô chữ đều (Text mono; Box không có prop mono): cột tên / huy hiệu / mức ưu tiên và số % thẳng hàng giữa các tài khoản. */}
       <Box key="accounts" flexDirection="column" flexShrink={0}>
-        {accs.map(a => {
-          // Khớp pickAccount: thiếu usage hoặc thiếu pct coi như đã dùng 100%.
-          const over = !a.hasUsage || (a.h5 ?? 100) >= quotaOpts.max5h || (a.d7 ?? 100) >= quotaOpts.max7d
+        {accs.map(raw => {
+          // Khớp pickAccount: cửa sổ đã qua giờ đặt lại tính 0%; thiếu usage / thiếu cả hai pct coi như đã dùng 100%.
+          const a = effective(raw, now)
+          const { h5, d7 } = cmpPcts(a) // thiếu một cửa sổ: hiện "?", không coi là hết
+          const over = !a.hasUsage || h5 >= quotaOpts.max5h || d7 >= quotaOpts.max7d
+          const out = a.hasUsage && (h5 >= 100 || d7 >= 100)
           const level = prio[a.number] ?? 'thuong'
           const pct = (v: number | undefined) => `${left(v).padStart(3)}%`
+          // Giờ đặt lại của cửa sổ căng nhất (ghi rõ 5h / 7d để không đọc nhầm giờ 5 giờ cạnh số 7 ngày).
+          const tight = d7 >= h5 ? { name: '7d', iso: a.d7Reset } : { name: '5h', iso: a.h5Reset }
+          const resetText = tight.iso ? `  ↻${tight.name} ${fmtIso(tight.iso, now)}` : ''
           const body =
             a.status === 'ok' || (a.status === 'unavailable' && a.hasUsage)
-              ? `5h còn ${pct(a.h5)} · 7d còn ${pct(a.d7)}${a.h5Reset ? `  ↻${fmtReset(a.h5Reset, now)}` : ''}`
+              ? `5h còn ${pct(a.h5)} · 7d còn ${pct(a.d7)}${resetText}`
               : a.status === 'relogin_required'
                 ? 'cần đăng nhập lại'
                 : a.status
-          const color = a.status !== 'ok' && !(a.status === 'unavailable' && a.hasUsage) ? 'error' : over || a.err ? 'warning' : undefined
+          const color = (a.status !== 'ok' && !(a.status === 'unavailable' && a.hasUsage)) || out ? 'error' : over || a.err ? 'warning' : undefined
           // Dòng 1: tên (email / TK{n}; đậm nếu đang đăng nhập) | huy hiệu | nút mức ưu tiên; dòng 2: quota, thụt 2.
           return (
             <Box key={`acc-${a.number}`} flexDirection="column" flexShrink={0}>

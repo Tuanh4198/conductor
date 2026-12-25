@@ -1,9 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { ConductorJob, ConductorNode, ConductorQuestion, ConductorTodo, JobKind, PrioLevel, PrioMap, QuotaAccount } from '../types'
+import type { AfkState, ConductorJob, ConductorNode, ConductorQuestion, ConductorTodo, JobKind, PrioLevel, PrioMap, QuotaAccount } from '../types'
 import { BEAT_MS, KIND_LABEL, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob, withTimeout } from './journal.tsx'
 import { PANE, addNode, addStep, clearDone, endNode, endStep, ensureMain, failIfRunning, fmtHm, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
+import { type PathCtx, bashWriteTargets, isAllowedPath, isDocFile } from './guard.tsx'
+import { type LiveQuota, applyLive, cmpPcts, effective, fmtIso, fmtWhen, keepNewerLive, leftPct, measureTarget, measuredAt, parseMeasure, parseRateLimitEvent } from './quota.tsx'
 
 type Api = EngineInterface
 
@@ -14,6 +16,37 @@ const TOOL_LIST = 'viec_da_giao'
 const TOOL_LIST_FULL = `mcp__${P}__${TOOL_LIST}`
 const TOOL_ASK = 'cho_tra_loi'
 const TOOL_ASK_FULL = `mcp__${P}__${TOOL_ASK}`
+const TOOL_AFK = 'afk_xong'
+const TOOL_AFK_FULL = `mcp__${P}__${TOOL_AFK}`
+const ASK_TOOL = 'AskUserQuestion'
+
+/**
+ * Quy tắc AFK: KHÔNG đặt vào system prompt (đổi giữa phiên làm mất prompt cache); nối vào cuối tin nhắn người dùng
+ * (prompt.submit, dạng context) hoặc vào lời nhắc tự tiếp đầu tiên khi bật giữa chừng.
+ */
+const AFK_RULES = `[conductor · AFK đang bật] Người dùng đang VẮNG MẶT:
+- Lập TodoWrite cho toàn bộ việc, chia phần độc lập, giao worker song song (${TOOL}), làm liên tục tới hết.
+- Không hỏi, không dừng chờ. Gặp lựa chọn thì lấy phương án an toàn, dễ đảo ngược, đúng quy ước repo; ghi lại quyết định và lý do.
+- Phần nào bị kẹt thì ghi câu hỏi kèm các đáp án đề xuất bằng ${TOOL_ASK}, bỏ qua phần đó, làm phần khác.
+- KHÔNG tự làm khi vắng mặt, dù thuận tiện: commit / push / merge / deploy (chỉ sửa file, để nguyên thay đổi cho người dùng xem), sửa cấu hình hoặc dữ liệu production, xoá dữ liệu không do mình tạo, gửi tin / email ra ngoài, chi tiền, nới quyền, đăng nhập / đổi tài khoản; ghi các việc này vào ${TOOL_ASK}. Trừ khi chính yêu cầu của người dùng đã cho phép rõ ràng đúng việc đó. Quy tắc của repo và tổ chức vẫn áp dụng nguyên vẹn. Brief cho worker cũng phải ghi: không commit, không push.
+- Mỗi phần xong phải chạy test / kiểm tra và review trước khi sang phần sau; lỗi cùng một chỗ thử tối đa 3 cách rồi ghi lại và chuyển việc.
+- Không mở rộng phạm vi ngoài việc được giao.
+- Hết việc làm được thì gọi ${TOOL_AFK}.`
+
+/** Lời nhắc tự tiếp khi AFK bật (plugin gửi khi lượt phiên chính kết thúc). */
+const AFK_CONTINUE = `[conductor · AFK] Người dùng vẫn vắng. Tiếp tục phần còn lại (theo TodoWrite); hết việc làm được thì gọi ${TOOL_AFK}.`
+const AFK_ASK_DENY = `[${P} · AFK] Người dùng đang vắng mặt, không hỏi được. Ghi câu hỏi kèm các đáp án đề xuất bằng ${TOOL_ASK} them=[...], rồi tự chọn phương án an toàn, dễ đảo ngược, hoặc làm phần khác.`
+/** Thử lại sau lỗi: 1, 5, 15 phút rồi tắt AFK. */
+const AFK_RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000]
+/** Lượt kết thúc mà còn nút chạy: mốc dự phòng tự tiếp; subagent thật còn chạy thì gia hạn tối đa AFK_FALLBACK_MAX_MS. */
+const AFK_FALLBACK_MS = 10 * 60_000
+const AFK_FALLBACK_MAX_MS = 60 * 60_000
+/** inTurn mà không có hoạt động quá chừng này (và không còn nút chạy) thì coi cờ là kẹt. */
+const AFK_STUCK_MS = 60 * 60_000
+/** Số lượt tự tiếp liền giao việc mà không việc nào thành công thì tắt AFK. */
+const AFK_BURN_MAX = 3
+/** Chưa biết giờ đặt lại quota thì chờ chừng này. */
+const AFK_QUOTA_WAIT_MS = 30 * 60_000
 /** Tool todo của phiên (build 2.1.347 chỉ có TodoWrite; không có kiểu input cho TaskCreate / TaskUpdate). */
 const TODO_TOOL = 'TodoWrite'
 /** Số câu hỏi chờ tối đa; quá thì bỏ câu cũ nhất (và báo trong kết quả tool). */
@@ -40,20 +73,20 @@ const tick = atom({ plugin: 'conductor', key: 'tick' } as const, 0)
 const curVersion = atom({ plugin: 'conductor', key: 'curVersion' } as const, '')
 const latestVersion = atom({ plugin: 'conductor', key: 'latestVersion' } as const, '')
 const updatePhase = atom({ plugin: 'conductor', key: 'updatePhase' } as const, '')
+const AFK_OFF: AfkState = { on: false, startedAt: 0, turns: 0, idleTurns: 0, waitUntil: 0 }
+/** Chế độ AFK theo phiên (cùng địa chỉ với atom trong tree.tsx, nơi pane đọc). Không lưu bền: phiên mới luôn tắt. */
+const afk = atom({ plugin: 'conductor', key: 'afk' } as const, AFK_OFF, { shape: 'afk-1' })
 
 /** Tool phiên chính không được dùng: buộc giao cho worker. */
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
 
-/** Lệnh Bash ghi / sửa / xoá file (chặn ở phiên chính). Lệnh đọc như `git diff`, `ls`, `cat` vẫn chạy. */
-const BASH_WRITE =
-  /(^|[^<>&|0-9])>>?(?!\s*(?:&|\/dev\/null|NUL\b))|\btee\b|\bsed\s+(-[a-zA-Z]*\s+)*-i|\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item)\b|(^|[;&|]\s*)(rm|mv|cp|mkdir|touch|truncate|dd)\s|\bgit\s+(commit|apply|checkout\s+--|restore|reset|stash|rm|mv)\b|\bpatch\b/
-
 /**
  * Cấu hình (userConfig trong plugin.json; sửa trong /config hoặc settings `pluginConfigs.conductor`).
  * Tài khoản và subagent tự phát hiện: tài khoản từ `cswap list --json` (loại bỏ bằng `cswap disable`),
- * subagent qua sự kiện spawn; cấu hình chỉ chỉnh ngưỡng, model, thời gian treo, tự mở pane.
+ * subagent qua sự kiện spawn; cấu hình chỉ chỉnh ngưỡng mềm, model, thời gian treo, tự mở pane, chế độ quyền của worker.
  */
-type Cfg = { model: Record<string, string>; max5h: number; max7d: number; activePenalty: number; idleMs: number; hardMs: number; openPanel: boolean; quotaTtlMs: number }
+type WorkerPermission = 'auto' | 'acceptEdits'
+type Cfg = { model: Record<string, string>; max5h: number; max7d: number; activePenalty: number; idleMs: number; hardMs: number; openPanel: boolean; quotaTtlMs: number; workerPermission: WorkerPermission; afkMaxMs: number }
 const DEFAULT_CFG: Cfg = {
   model: { nhe: 'haiku', thuong: 'sonnet', kho: 'opus' },
   max5h: 85,
@@ -63,6 +96,8 @@ const DEFAULT_CFG: Cfg = {
   hardMs: 90 * 60_000,
   openPanel: true,
   quotaTtlMs: 15 * 60_000,
+  workerPermission: 'auto',
+  afkMaxMs: 8 * 3_600_000,
 }
 let CFG: Cfg = DEFAULT_CFG
 
@@ -78,18 +113,27 @@ function readCfg(o: PluginOptions): Cfg {
     hardMs: num('hardMinutes', 90) * 60_000,
     openPanel: typeof o.openPanel === 'boolean' ? o.openPanel : DEFAULT_CFG.openPanel,
     quotaTtlMs: Math.max(0, num('quotaRefreshMinutes', 15)) * 60_000,
+    // Chỉ nhận 'auto' | 'acceptEdits'; giá trị khác về 'auto'. Không bao giờ bypassPermissions.
+    workerPermission: str('workerPermission', 'auto') === 'acceptEdits' ? 'acceptEdits' : 'auto',
+    afkMaxMs: Math.max(0, num('afkMaxHours', 8)) * 3_600_000,
   }
 }
 
+/** Cách hỏi người dùng: luôn bằng hộp chọn đáp án (AskUserQuestion), không viết câu hỏi trơn. */
+const ASK_HOW = `hỏi bằng tool AskUserQuestion: mỗi câu 2–4 đáp án cụ thể bấm được, đáp án khuyên dùng đứng đầu và ghi "(Khuyên dùng)", gom tối đa 4 câu một lần; KHÔNG viết câu hỏi trơn ở cuối câu trả lời. Điều có mặc định hợp lý thì tự chọn và làm, không hỏi`
+
 /** Quy tắc khi không giao được qua cswap: hỏi người dùng thay vì lặng lẽ dùng subagent (tốn quota tài khoản điều phối). */
-const ASK_USER = `Khi ${TOOL} báo không giao được (mọi tài khoản quá ngưỡng / đặt không dùng / cswap lỗi): HỎI NGƯỜI DÙNG bằng một câu ngắn nêu lý do và các lựa chọn (chờ đặt lại lúc HH:mm giờ Việt Nam, dùng subagent trên tài khoản điều phối, hạ mức), KHÔNG lặng lẽ chuyển sang subagent (conductor:coder / batch / reviewer / search / advisor). Ngoại lệ: người dùng đã đồng ý dùng subagent trong hội thoại này.`
+const ASK_USER = `Khi ${TOOL} báo không giao được (mọi tài khoản đã hết quota / đặt không dùng / cswap lỗi): ${ASK_HOW}; đáp án gồm "Chờ tới HH:mm" (giờ đặt lại sớm nhất trong kết quả tool), "Dùng subagent trên tài khoản điều phối", "Đổi tài khoản". KHÔNG lặng lẽ chuyển sang subagent (conductor:coder / batch / reviewer / search / advisor). Ngoại lệ: người dùng đã đồng ý dùng subagent trong hội thoại này.`
 
 /** Quy tắc câu hỏi chờ người dùng (pane hiện trong khối VIỆC CHỜ để người dùng tự đánh dấu xong). */
-const QUESTION_RULE = `Khi kết thúc lượt mà còn câu hỏi chờ người dùng trả lời: gọi ${TOOL_ASK} them=[...] (mỗi câu ngắn). Khi người dùng đã trả lời / câu hỏi hết hiệu lực: gọi ${TOOL_ASK} xong=[id].`
+const QUESTION_RULE = `Cần người dùng quyết định thì ${ASK_HOW}. Worker (chạy -p) không hỏi được: nó trả câu hỏi kèm đáp án đề xuất trong kết quả, bạn đưa lên AskUserQuestion. Chỉ dùng ${TOOL_ASK} them=[...] khi AskUserQuestion không dùng được hoặc người dùng bỏ qua / hoãn câu hỏi (để ghi nhớ câu đó); người dùng đã trả lời / câu hỏi hết hiệu lực thì gọi ${TOOL_ASK} xong=[id].`
+
+/** Worker ngang năng lực điều phối: phải thử làm thật, không tự từ chối; lệnh bị từ chối quyền thì báo, không lách. */
+const CAPABILITY_RULE = `Worker ngang năng lực điều phối (cùng bộ tool, chạy --permission-mode auto: build, test, lint, git, python… đều chạy được): việc gì điều phối làm được thì giao được. Không tự từ chối thay worker khi chưa giao thử; worker báo "không làm được" phải kèm lệnh đã thử và nguyên văn lỗi.`
 
 const MAIN_RULES = `# Điều phối – thực thi (plugin conductor)
-Bạn là phiên ĐIỀU PHỐI. Không tự sửa file (Edit/Write đã bị ẩn); việc của bạn: hiểu yêu cầu, chia việc, giao, kiểm tra, báo kết quả.
-- Mọi việc nặng giao bằng tool \`${TOOL}\` (Claude CLI qua cswap, chạy trên tài khoản khác nên không tốn quota tài khoản điều phối). Không tự gõ \`cswap\` / \`claude -p\` bằng Bash. Không cần người dùng nhắc. Tham số \`loai\`:
+Bạn là phiên ĐIỀU PHỐI: hiểu yêu cầu, chia việc, giao, kiểm tra, báo kết quả. Sửa code trong repo thì giao worker (Edit/Write và Bash ghi vào file code của phiên này bị chặn). Bạn vẫn tự làm được: đọc, chạy lệnh, dọn file tạm, commit, ghi file tạm / tài liệu (.md…) / memory.
+- Mọi việc nặng giao bằng tool \`${TOOL}\` (Claude CLI qua cswap, chạy trên tài khoản khác nên không tốn quota tài khoản điều phối). Không tự gõ \`cswap\` / \`claude -p\` bằng Bash. Không cần người dùng nhắc. ${CAPABILITY_RULE} Tham số \`loai\`:
   · lam (mặc định): sửa code, việc hàng loạt, phân tích dài; muc nhe=haiku / thuong=sonnet / kho=opus.
   · review: kiểm git diff sau khi có code sửa (chỉ đọc, tự ép; mặc định cùng mức với worker vừa sửa). Subagent \`conductor:reviewer\` chỉ dùng khi \`${TOOL}\` không giao được.
   · tra-cuu: tìm code, đọc tài liệu, khảo sát repo (chỉ đọc, mặc định haiku). Subagent \`conductor:search\` chỉ cho tra cứu rất nhỏ (1–2 lệnh grep / đọc) hoặc khi không giao được.
@@ -99,11 +143,14 @@ Bạn là phiên ĐIỀU PHỐI. Không tự sửa file (Edit/Write đã bị �
 - ${QUESTION_RULE}
 - Giữ phiên điều phối gọn: không tự đọc file dài, không dán nguyên báo cáo dài của worker; giao đi rồi chỉ tóm tắt kết quả cho người dùng.
 - Đã có code bị sửa thì PHẢI review bằng \`${TOOL}\` loai='review' trước khi kết thúc; phiên không kết thúc được khi chưa review.
-- Brief cho worker đầy đủ: mục tiêu, file liên quan, ràng buộc, cách kiểm tra. Worker không thấy hội thoại này.`
+- Brief cho worker đầy đủ: mục tiêu, file liên quan, ràng buộc, cách kiểm tra. Worker không thấy hội thoại này.
+- Chế độ AFK (người dùng bật trên pane / /conductor afk): người dùng vắng mặt, plugin tự gửi lời nhắc tiếp khi lượt kết thúc; khi bật, quy tắc AFK đi kèm tin nhắn và phải theo đúng.`
 
 const TOOL_DESCRIPTION = `Giao việc cho Claude CLI chạy qua cswap (plugin conductor tự chọn model theo mức và tài khoản còn quota; chỉ ngắt khi worker treo). Trả về kết quả cuối, session_id, file đã đổi.
 QUY TẮC (không cần người dùng nhắc):
-- Phiên chính (không có Edit/Write) là ĐIỀU PHỐI: giao việc nặng bằng tool này để tiết kiệm quota tài khoản điều phối. loai: 'lam' (mặc định; sửa code, việc hàng loạt, phân tích dài) | 'review' (kiểm git diff, chỉ đọc, mặc định cùng mức worker vừa sửa; conductor:reviewer chỉ khi tool không giao được) | 'tra-cuu' (tìm code, đọc tài liệu; chỉ đọc, mặc định haiku; conductor:search chỉ cho tra cứu 1–2 lệnh hoặc khi không giao được) | 'y-kien' (ý kiến thứ hai; chỉ đọc, mặc định opus). Mức nhe=haiku / thuong=sonnet / kho=opus; việc độc lập gọi song song.
+- Phiên chính là ĐIỀU PHỐI: sửa code trong repo thì giao bằng tool này (cho_sua=true); điều phối tự làm được việc đọc, chạy lệnh, dọn file tạm, commit, ghi file tạm / tài liệu / memory. Giao việc nặng bằng tool này để tiết kiệm quota tài khoản điều phối.
+- ${CAPABILITY_RULE}
+- loai: 'lam' (mặc định; sửa code, việc hàng loạt, phân tích dài) | 'review' (kiểm git diff, chỉ đọc, mặc định cùng mức worker vừa sửa; conductor:reviewer chỉ khi tool không giao được) | 'tra-cuu' (tìm code, đọc tài liệu; chỉ đọc, mặc định haiku; conductor:search chỉ cho tra cứu 1–2 lệnh hoặc khi không giao được) | 'y-kien' (ý kiến thứ hai; chỉ đọc, mặc định opus). Mức nhe=haiku / thuong=sonnet / kho=opus; việc độc lập gọi song song.
 - Không tự gõ lệnh cswap / claude -p bằng Bash; luôn qua tool này.
 - Brief đầy đủ (mục tiêu, file, ràng buộc, cách kiểm tra): worker không thấy hội thoại.
 - Worker bị ngắt vì treo: gọi lại với tiep_phien = session_id và cùng tai_khoan.
@@ -113,12 +160,18 @@ QUY TẮC (không cần người dùng nhắc):
 - Giữ phiên điều phối gọn: không tự đọc file dài, chỉ tóm tắt kết quả worker.
 - Có code bị sửa thì phải review bằng tool này (loai='review') trước khi kết thúc.`
 
-const REVIEW_NUDGE = `[conductor] Có code đã sửa nhưng chưa review. Giao ${TOOL} loai='review' (cùng mức với worker đã sửa) kiểm diff, xử lý kết quả rồi mới báo xong; chỉ khi ${TOOL} không giao được mới hỏi người dùng (hoặc dùng subagent conductor:reviewer nếu họ đồng ý). (Người dùng có thể tắt bằng /conductor off.)`
+const REVIEW_NUDGE = `[conductor] Có code đã sửa nhưng chưa review. Giao ${TOOL} loai='review' (cùng mức với worker đã sửa) kiểm diff, xử lý kết quả rồi mới báo xong; chỉ khi ${TOOL} không giao được mới hỏi người dùng bằng AskUserQuestion (đáp án: chờ tới giờ đặt lại, dùng subagent conductor:reviewer, đổi tài khoản). (Người dùng có thể tắt bằng /conductor off.)`
+
+/** Câu dặn chung của mọi việc chỉ đọc (review / tra cứu / ý kiến / lam không cho_sua). */
+const READONLY_RULE = `Không sửa file nào, kể cả qua Bash / PowerShell; KHÔNG git stash / checkout / restore / reset / clean / commit (sẽ làm mất thay đổi chưa commit). Được chạy lệnh đọc, build, test; file tạm chỉ đặt trong thư mục tạm.`
+/** Mẫu lệnh git làm mất thay đổi chưa commit: chặn cứng ở worker chỉ đọc (mỗi mẫu một phần tử argv). */
+const READONLY_DENY_BASH = ['Bash(git stash *)', 'Bash(git checkout *)', 'Bash(git restore *)', 'Bash(git reset *)', 'Bash(git clean *)']
 
 /** Lời dặn đầu brief của review (sao tinh thần từ agents/reviewer.md); loai='review' luôn chỉ đọc. */
-const REVIEW_PREFIX = `[REVIEW – CHỈ ĐỌC] Review độc lập thay đổi chưa commit của thư mục làm việc: chạy git diff, git diff --cached và đọc các file mới chưa theo dõi (git status --porcelain), đọc code xung quanh khi cần. Tìm lỗi đúng/sai, hồi quy dữ liệu, vi phạm quy tắc repo (CLAUDE.md, skill bắt buộc), lỗ hổng bảo mật trong phần đổi; chạy test nếu được phép. KHÔNG sửa file nào. Trả về danh sách theo mức (nghiêm trọng / nên sửa / nhỏ), mỗi mục có file:dòng, mô tả, kịch bản gây lỗi; không có lỗi thì trả đúng "Không thấy lỗi". Ngắn gọn, không dán lại đoạn code dài.`
-const LOOKUP_PREFIX = `[TRA CỨU – CHỈ ĐỌC] Không sửa file nào. Trả lời ngắn gọn, trọng tâm: kết luận trước, kèm file:dòng hoặc nguồn; không dán lại đoạn dài.`
-const OPINION_PREFIX = `[Ý KIẾN THỨ HAI – CHỈ ĐỌC] Không sửa file nào. Nêu khuyến nghị rõ ràng kèm các đánh đổi chính, ngắn gọn; chỉ ra điều bạn không chắc.`
+const REVIEW_PREFIX = `[REVIEW – CHỈ ĐỌC] ${READONLY_RULE} Review độc lập thay đổi chưa commit của thư mục làm việc: chạy git diff, git diff --cached và đọc các file mới chưa theo dõi (git status --porcelain), đọc code xung quanh khi cần. Tìm lỗi đúng/sai, hồi quy dữ liệu, vi phạm quy tắc repo (CLAUDE.md, skill bắt buộc), lỗ hổng bảo mật trong phần đổi; chạy test nếu được phép. Trả về danh sách theo mức (nghiêm trọng / nên sửa / nhỏ), mỗi mục có file:dòng, mô tả, kịch bản gây lỗi; không có lỗi thì trả đúng "Không thấy lỗi". Ngắn gọn, không dán lại đoạn code dài.`
+const LOOKUP_PREFIX = `[TRA CỨU – CHỈ ĐỌC] ${READONLY_RULE} Trả lời ngắn gọn, trọng tâm: kết luận trước, kèm file:dòng hoặc nguồn; không dán lại đoạn dài.`
+const OPINION_PREFIX = `[Ý KIẾN THỨ HAI – CHỈ ĐỌC] ${READONLY_RULE} Nêu khuyến nghị rõ ràng kèm các đánh đổi chính, ngắn gọn; chỉ ra điều bạn không chắc.`
+const READONLY_PREFIX = `[CHỈ ĐỌC] Việc này không cho sửa file (Edit/Write/NotebookEdit bị tắt). ${READONLY_RULE}`
 
 /** Mức mặc định khi không truyền `muc`: review lấy mức của lần sửa gần nhất (`lastEditMuc`), tra-cuu nhẹ, y-kien khó. */
 const DEFAULT_MUC: Record<Exclude<JobKind, 'lam'>, string> = { review: 'thuong', 'tra-cuu': 'nhe', 'y-kien': 'kho' }
@@ -131,7 +184,10 @@ const SUB_RULES = `# Tự đánh giá cỡ việc (plugin conductor)
 Bạn là worker được giao việc. Trước khi làm, tự đánh giá:
 - Việc vừa sức (một mục tiêu rõ, ít file, làm liền một mạch được): TỰ LÀM, không chia.
 - Việc còn lớn (nhiều phần độc lập, nhiều module, hoặc cần tra cứu rộng trước): chia nhỏ, giao subagent \`conductor:search\` / \`conductor:coder\` / \`conductor:batch\` (gọi song song phần độc lập), rồi tự ghép và kiểm kết quả.
-- Không chia chỉ để chuyển lời; mỗi phần giao đi phải có brief đầy đủ. Trả về cho cấp trên kết quả đã ghép, không dán nguyên báo cáo con.`
+- Không chia chỉ để chuyển lời; mỗi phần giao đi phải có brief đầy đủ. Trả về cho cấp trên kết quả đã ghép, không dán nguyên báo cáo con.
+- Bạn ngang năng lực phiên điều phối: PHẢI thử làm thật (chạy build, test, lint, git, script…) trước khi kết luận. Chỉ báo "không làm được" sau khi đã thử, kèm lệnh đã thử và nguyên văn lỗi, và vẫn làm hết phần còn lại.
+- Lệnh bị từ chối quyền thì KHÔNG lách bằng đường khác (lệnh khác, script, tool khác): ghi lại nguyên văn và báo lên.
+- Không hỏi được người dùng (chạy -p): cần quyết định thì chọn mặc định hợp lý và làm; điều thật sự phải hỏi thì ghi cuối kết quả dạng "CÂU HỎI: … | Đáp án: A (Khuyên dùng) / B / C" để điều phối hỏi.`
 
 type Usage = { pct?: number | null; resetsAt?: string } | null | undefined
 type RawAccount = {
@@ -156,13 +212,53 @@ const TIER: Record<PrioLevel, number> = { 'uu-tien': 0, thuong: 1, 'khong-dung':
 /** "tài khoản 2 (email)"; không có email thì "tài khoản 2". */
 const named = (n: number, email?: string) => `tài khoản ${n}${email ? ` (${email})` : ''}`
 
+/** Tài khoản có số liệu quota dùng được (cswap đọc được, hoặc đang lỗi usage mà còn số cũ). */
+const isUsable = (a: Account) => (a.status === 'ok' || (a.status === 'unavailable' && !!a.err)) && a.hasUsage
+
+/** Kết quả chọn: `quota` = từ chối vì mọi tài khoản được phép đã hết thật (đáng đọc lại quota một lần); `waitUntil` = giờ sớm nhất có tài khoản dùng lại được. */
+type PickResult = { account?: Account; why: string; quota?: boolean; waitUntil?: number }
+
+/** Các cửa sổ đã hết (>= 100%) của một tài khoản (đã tính lại theo giờ đặt lại), kèm giờ đặt lại (ms) nếu biết. */
+function exhausted(a: Account): { name: string; reset?: number }[] {
+  const out: { name: string; reset?: number }[] = []
+  const at = (iso?: string) => (iso && Number.isFinite(Date.parse(iso)) ? Date.parse(iso) : undefined)
+  const p = cmpPcts(a)
+  if (p.h5 >= 100) out.push({ name: '5 giờ', reset: at(a.h5Reset) })
+  if (p.d7 >= 100) out.push({ name: '7 ngày', reset: at(a.d7Reset) })
+  return out
+}
+
+/** Giờ tài khoản dùng lại được: khi MỌI cửa sổ đang hết đã đặt lại; thiếu giờ đặt lại thì undefined. */
+function readyAt(a: Account): number | undefined {
+  const ex = exhausted(a)
+  if (!ex.length || ex.some(x => x.reset === undefined)) return undefined
+  return Math.max(...ex.map(x => x.reset ?? 0))
+}
+
+/** Một dòng mô tả quota của tài khoản cho câu từ chối: cửa sổ nào hết (giờ đặt lại đúng cửa sổ đó), % còn lại mỗi cửa sổ, số đo cách đây bao lâu. */
+function accountLine(raw: Account, prio: PrioMap, now: number): string {
+  const name = `- ${named(raw.number, raw.email)}`
+  if (raw.disabled) return `${name}: đã tắt (cswap disable)`
+  if (raw.status === 'relogin_required') return `${name}: cần đăng nhập lại (cswap)`
+  if (!isUsable(raw)) return `${name}: không dùng được (${raw.status}${raw.hasUsage ? '' : ', thiếu số liệu quota'})`
+  const a = effective(raw, now)
+  const ex = exhausted(a)
+  const exText = ex.length ? `HẾT ${ex.map(x => `${x.name}${x.reset !== undefined ? ` (đặt lại ${fmtWhen(x.reset, now)})` : ''}`).join(', ')} · ` : ''
+  const at = measuredAt(a)
+  const age = at > 0 ? ` · số đo ${Math.max(0, Math.round((now - at) / 60_000))}' trước` : ''
+  const level = prio[a.number] === 'khong-dung' ? ' · đặt "không dùng"' : ''
+  return `${name}: ${exText}5 giờ còn ${leftPct(a.h5)}%, 7 ngày còn ${leftPct(a.d7)}%${age}${level}`
+}
+
 /**
- * Chọn tài khoản: bỏ 'khong-dung' và tài khoản quá ngưỡng; nhóm 'uu-tien' trước 'thuong',
- * trong nhóm lấy tài khoản ít dùng nhất (điểm = max(5 giờ, 7 ngày) + phạt nếu đang đăng nhập).
+ * Chọn tài khoản (% đã tính lại theo giờ đặt lại). Bỏ 'khong-dung'; nhóm 'uu-tien' trước 'thuong', trong nhóm lấy tài khoản ít dùng nhất
+ * (điểm = max(5 giờ, 7 ngày) + phạt nếu đang đăng nhập / số liệu lỗi). max5h / max7d là ngưỡng MỀM: ưu tiên tài khoản dưới ngưỡng;
+ * không còn ai dưới ngưỡng thì vẫn giao cho tài khoản còn thật (5 giờ < 100 và 7 ngày < 100). Chỉ từ chối khi mọi tài khoản được phép đã hết.
  * Chỉ định `forced` thì bỏ qua mức ưu tiên (vẫn phải dùng được). Trả lý do khi không có.
  */
-function pickAccount(accounts: Account[], forced?: number, prio: PrioMap = {}): { account?: Account; why: string } {
-  const usable = accounts.filter(a => (a.status === 'ok' || (a.status === 'unavailable' && !!a.err)) && a.hasUsage)
+function pickAccount(all: Account[], forced?: number, prio: PrioMap = {}, now = Date.now()): PickResult {
+  const accounts = all.map(a => effective(a, now))
+  const usable = accounts.filter(isUsable)
   if (forced !== undefined) {
     const a = usable.find(x => x.number === forced)
     return a
@@ -180,28 +276,44 @@ function pickAccount(accounts: Account[], forced?: number, prio: PrioMap = {}): 
   }
   const scored = allowed
     .map(a => {
-      const h5 = a.h5 ?? 100
-      const d7 = a.d7 ?? 100
-      return { a, h5, d7, level: prio[a.number] ?? 'thuong', score: Math.max(h5, d7) + (a.active ? CFG.activePenalty : 0) + (a.err ? ERR_PENALTY : 0) }
+      const { h5, d7, partial } = cmpPcts(a)
+      return { a, h5, d7, partial, level: prio[a.number] ?? 'thuong', score: Math.max(h5, d7) + (a.active ? CFG.activePenalty : 0) + (a.err ? ERR_PENALTY : 0) }
     })
-    .filter(x => x.h5 < CFG.max5h && x.d7 < CFG.max7d)
-    .sort((x, y) => TIER[x.level] - TIER[y.level] || x.score - y.score)
-  const best = scored[0]
+    .sort((x, y) => TIER[x.level] - TIER[y.level] || Number(x.partial) - Number(y.partial) || x.score - y.score)
+  const best = scored.find(x => x.h5 < CFG.max5h && x.d7 < CFG.max7d)
   if (best) {
-    const quota = `5 giờ ${best.h5}%, 7 ngày ${best.d7}%`
+    const quota = `5 giờ ${best.a.h5 ?? '?'}%, 7 ngày ${best.a.d7 ?? '?'}%`
     const reason = best.level === 'uu-tien' ? `ưu tiên · ${quota}` : `thường · ít dùng nhất · ${quota}`
     const penalty = best.a.active ? ` (đang đăng nhập bị cộng ${CFG.activePenalty})` : ''
     // Người được chọn là 'thuong' mà trong nhóm có tài khoản ưu tiên: các tài khoản đó chắc chắn đã quá ngưỡng.
     const prioOver = best.level === 'thuong' && allowed.some(a => prio[a.number] === 'uu-tien') ? ' (tài khoản ưu tiên đã quá ngưỡng)' : ''
     return { account: best.a, why: `${named(best.a.number, best.a.email)}: ${reason}${penalty}${prioOver}` }
   }
-  const resets = allowed
-    .map(a => a.h5Reset)
-    .filter((x): x is string => !!x)
-    .sort()
-  return {
-    why: `mọi tài khoản có thể giao đã quá ngưỡng (5 giờ ${CFG.max5h}%, 7 ngày ${CFG.max7d}%)${skipped ? `; ${skipped} tài khoản đặt "không dùng"` : ''}${resets[0] ? `; đặt lại sớm nhất: ${resets[0]}` : ''}`,
+  // Ngưỡng mềm: không ai dưới ngưỡng thì vẫn giao cho tài khoản còn thật, theo mức ưu tiên rồi điểm thấp nhất.
+  const near = scored.find(x => x.h5 < 100 && x.d7 < 100)
+  if (near) {
+    const left = `5 giờ còn ${leftPct(near.a.h5)}%, 7 ngày còn ${leftPct(near.a.d7)}%`
+    return { account: near.a, why: `${named(near.a.number, near.a.email)}: sắp hết: ${left} (mọi tài khoản đã qua ngưỡng mềm 5 giờ ${CFG.max5h}% / 7 ngày ${CFG.max7d}%)` }
   }
+  const ready = allowed.map(readyAt).filter((x): x is number => x !== undefined)
+  const waitUntil = ready.length ? Math.min(...ready) : undefined
+  return {
+    quota: true,
+    ...(waitUntil !== undefined ? { waitUntil } : {}),
+    why: `mọi tài khoản được phép đã hết quota${skipped ? `; ${skipped} tài khoản đặt "không dùng"` : ''}${waitUntil !== undefined ? `; dùng lại được sớm nhất lúc ${fmtWhen(waitUntil, now)} (giờ Việt Nam)` : ''}`,
+  }
+}
+
+/** Câu từ chối vì quota: lý do chung + từng tài khoản (cửa sổ hết, % còn lại, giờ đặt lại đúng cửa sổ chặn, tuổi số đo) + cách hỏi người dùng. */
+function refusalText(p: PickResult, all: Account[], prio: PrioMap, now: number): string {
+  const lines = all.map(a => accountLine(a, prio, now))
+  const wait = p.waitUntil !== undefined ? `"Chờ tới ${fmtWhen(p.waitUntil, now)}"` : '"Chờ tới giờ đặt lại"'
+  return [
+    `Không giao được: ${p.why}.`,
+    ...(lines.length ? ['Tài khoản:', ...lines] : []),
+    '',
+    `KHÔNG tự chuyển sang subagent. Hỏi người dùng bằng AskUserQuestion (trừ khi họ đã đồng ý dùng subagent trong hội thoại này), đáp án: ${wait} (Khuyên dùng), "Dùng subagent trên tài khoản điều phối", "Đổi tài khoản" (đăng nhập / bật lại tài khoản khác trong cswap).`,
+  ].join('\n')
 }
 
 async function readAccounts($: Api, fresh = false): Promise<Account[]> {
@@ -409,14 +521,16 @@ async function doRead($: Api, now: number, fresh = false): Promise<string> {
       if (retryAt > end) wait = Math.min(BACKOFF_CAP_MS, Math.max(wait, retryAt - end)) // tôn trọng Retry-After của cswap
       // Hàng không đọc được usage (429…) mà bản trước còn số liệu thì giữ RIÊNG phần số liệu cũ (h5, d7, mốc đặt lại, usageAt); active / status / disabled / err / retryAt lấy từ hàng mới.
       // Số liệu cũ hơn 2 giờ thì bỏ (hasUsage=false): không giao việc theo số của nhiều giờ trước.
+      // Cửa sổ có số trực tiếp (rate_limit_event / session.measure) đo SAU số cswap thì giữ số trực tiếp (keepNewerLive).
       const merged = list?.map(a => {
         const { ageS, ...row } = a
-        if (row.hasUsage) return { ...row, usageAt: end - (ageS ?? 0) * 1000 }
-        const old = row.err ? c.accounts.find(x => x.number === row.number) : undefined
+        const prev = c.accounts.find(x => x.number === row.number)
+        if (row.hasUsage) return keepNewerLive({ ...row, usageAt: end - (ageS ?? 0) * 1000 }, prev)
+        const old = row.err ? prev : undefined
         const oldAt = old?.usageAt ?? c.at
         if (!old?.hasUsage || !(end - oldAt <= USAGE_KEEP_MS)) return row
         const keep: Partial<Account> = { hasUsage: true, usageAt: oldAt }
-        for (const k of ['h5', 'd7', 'h5Reset', 'd7Reset'] as const) if (old[k] !== undefined) Object.assign(keep, { [k]: old[k] })
+        for (const k of ['h5', 'd7', 'h5Reset', 'd7Reset', 'h5At', 'd7At'] as const) if (old[k] !== undefined) Object.assign(keep, { [k]: old[k] })
         return { ...row, ...keep }
       })
       return {
@@ -443,7 +557,8 @@ async function doRead($: Api, now: number, fresh = false): Promise<string> {
  * Lỗi / 429 thì lùi 5 → 10 → 20 … tối đa 60 phút (hoặc Retry-After của cswap nếu dài hơn), dữ liệu cũ giữ nguyên.
  * Không bao giờ throw; trả lỗi ('' nếu không lỗi; còn dữ liệu cũ dùng được thì cũng ''), chỉ trả lỗi khi chưa có số liệu nào.
  */
-async function refreshAccounts($: Api, force = false): Promise<string> {
+async function refreshAccounts($: Api, force = false, opts: { silent?: boolean; fresh?: boolean } = {}): Promise<string> {
+  const fresh = opts.fresh ?? force
   try {
     const now = await $.clock.now().catch(() => 0)
     const held = await loadQuota($)
@@ -452,11 +567,11 @@ async function refreshAccounts($: Api, force = false): Promise<string> {
     const noData = c.accounts.length === 0
     if (reading) return await reading
     if (now > 0 && c.backoffUntil > now) {
-      if (force) notify($, `Quota đang bị giới hạn, thử lại sau ${fmtHm(c.backoffUntil)}.`)
+      if (force && !opts.silent) notify($, `Quota đang bị giới hạn, thử lại sau ${fmtHm(c.backoffUntil)}.`)
       return noData ? `cswap đang bị giới hạn, thử lại sau ${fmtHm(c.backoffUntil)}${c.err ? ` (${c.err})` : ''}` : ''
     }
     if (now > 0 && !wantRead(c, now, force)) {
-      if (force && c.lockUntil <= now) notify($, 'Vừa đọc quota cách đây chưa tới 60 giây, thử lại sau.')
+      if (force && !opts.silent && c.lockUntil <= now) notify($, 'Vừa đọc quota cách đây chưa tới 60 giây, thử lại sau.')
       if (noData && c.lockUntil > now) return 'phiên khác đang đọc quota, thử lại sau ít giây'
       return ''
     }
@@ -468,7 +583,7 @@ async function refreshAccounts($: Api, force = false): Promise<string> {
     }
     const run = (async () => {
       try {
-        return await doRead($, now, force)
+        return await doRead($, now, fresh)
       } finally {
         reading = undefined
       }
@@ -479,6 +594,24 @@ async function refreshAccounts($: Api, force = false): Promise<string> {
     return err && (await read($, accounts)).length ? '' : err
   } catch (err) {
     return String(err).slice(0, 200)
+  }
+}
+
+/**
+ * Ghi số đo trực tiếp (rate_limit_event của worker / session.measure của phiên đang đăng nhập) vào quota chung rồi đưa lên atom.
+ * `target` chọn số tài khoản từ danh sách hiện có. Chỉ ghi khi % / giờ đặt lại đổi hoặc đã quá 60 giây (applyLive). Không bao giờ throw.
+ */
+async function recordLive($: Api, live: LiveQuota, target: (accounts: Account[], now: number) => number | undefined): Promise<void> {
+  try {
+    const now = await $.clock.now()
+    const written = await mutateQuota($, c => {
+      const n = target(c.accounts, now)
+      const next = n === undefined ? undefined : applyLive(c.accounts, n, live, now)
+      return next ? { ...c, accounts: next } : undefined
+    })
+    if (written) await applyQuota($, written, now)
+  } catch {
+    /* số trực tiếp chỉ là bổ sung: lỗi store không được làm hỏng worker / phiên */
   }
 }
 
@@ -842,6 +975,8 @@ type StepHooks = {
   end: (id: string, isError: boolean) => Promise<void>
   /** Gọi ngay khi biết (hoặc đổi) session_id của worker: để ghi nhật ký trước khi worker xong. */
   session: (id: string) => Promise<void>
+  /** Dòng `rate_limit_event`: số quota trực tiếp của tài khoản worker đang chạy. */
+  rateLimit?: (live: LiveQuota) => Promise<void>
 }
 
 async function runWorker($: Api, argv: string[], input: string, label: string, steps: StepHooks): Promise<WorkerOutcome> {
@@ -893,6 +1028,11 @@ async function runWorker($: Api, argv: string[], input: string, label: string, s
           out.sessionId = j.session_id
           await steps.session(j.session_id) // dòng system/init: quan trọng nhất để còn làm tiếp được
         }
+        if (j.type === 'rate_limit_event') {
+          const live = parseRateLimitEvent(j)
+          if (live && steps.rateLimit) await steps.rateLimit(live)
+          continue
+        }
         if (j.type === 'user') {
           for (const c of j.message?.content ?? []) if (c.type === 'tool_result' && c.tool_use_id) await steps.end(c.tool_use_id, !!c.is_error)
         }
@@ -940,22 +1080,6 @@ function changedFiles(lines: string[] | undefined): string {
   return lines.slice(0, 40).join('\n') + (lines.length > 40 ? `\n… và ${lines.length - 40} file khác` : '')
 }
 
-const DOC_EXT = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc'])
-const DOC_NAMES = new Set(['readme', 'changelog', 'license', 'notice'])
-const BEHAVIOR_DIRS = new Set(['agents', 'commands', 'skills', 'hooks', '.claude'])
-/** Tên file (đã hạ chữ thường) đổi hành vi dù đuôi .md/.txt. */
-const BEHAVIOR_FILES = /^(cmakelists\.txt|requirements[^/]*\.txt|constraints[^/]*\.txt|claude\.md|agents\.md)$/
-/** File chỉ là tài liệu (không cần review): đuôi .md/.mdx/.txt/.rst/.adoc, hoặc README/CHANGELOG/LICENSE/NOTICE không đuôi. Còn lại là code. */
-function isDocFile(path: string): boolean {
-  const parts = path.replace(/\\/g, '/').toLowerCase().split('/')
-  const base = parts.pop() ?? ''
-  if (!base) return false // thư mục (untracked "dir/"): không rõ → coi là code
-  // File nằm trong thư mục agents/commands/skills/hooks (hoặc requirements.txt) đổi hành vi → là code dù đuôi .md/.txt.
-  if (BEHAVIOR_FILES.test(base) || parts.some(s => BEHAVIOR_DIRS.has(s))) return false
-  const dot = base.lastIndexOf('.')
-  return dot === -1 ? DOC_NAMES.has(base) : DOC_EXT.has(base.slice(dot))
-}
-
 /** Đường dẫn từ một dòng porcelain: bỏ 2 ký tự trạng thái, lấy tên mới của đổi tên (`a -> b`), bỏ dấu nháy. */
 function porcelainPath(line: string): string {
   const p = line.slice(3).trim()
@@ -999,12 +1123,205 @@ function withSubRules<T extends { tool: string }>(e: T): T {
   return { ...e, prompt: SUB_PREFIX + prompt }
 }
 
-const EDIT_DENY =`[${P}] Phiên điều phối không tự sửa file. Giao việc bằng tool ${TOOL} (cho_sua=true). Người dùng có thể tắt bằng /conductor off.`
+const EDIT_DENY = `[${P}] Phiên điều phối không tự sửa code trong repo. Giao việc bằng tool ${TOOL} (cho_sua=true). Được ghi thẳng: thư mục tạm, memory (~/.claude/projects/*/memory/), file tài liệu (.md…). Người dùng có thể tắt bằng /conductor off.`
 
-/** Phiên chính (không agentId, không phải worker, conductor đang bật) gọi tool sửa file → chặn. */
-async function blocksEdit($: Api, tool: string, agentId?: string): Promise<boolean> {
+/** Bối cảnh xét đường dẫn ghi: cwd, thư mục nhà, thư mục tạm thật từ biến môi trường. Không throw. */
+async function pathCtx($: Api): Promise<PathCtx> {
+  // `$.env.get` phải nhận tên viết thẳng (engine liệt kê biến module đọc), nên mỗi biến một lời gọi.
+  const safe = async (p: PromiseLike<unknown>) => {
+    try {
+      return String((await p) ?? '')
+    } catch {
+      return ''
+    }
+  }
+  const cwd = String((await $.session.cwd().catch(() => '')) ?? '')
+  const home = (await safe($.env.get('USERPROFILE'))) || (await safe($.env.get('HOME')))
+  const temps = [await safe($.env.get('TEMP')), await safe($.env.get('TMP')), await safe($.env.get('TMPDIR'))].filter(Boolean)
+  return { ...(cwd ? { cwd } : {}), ...(home ? { home } : {}), temps }
+}
+
+/** Đường dẫn file của lời gọi Edit / Write / NotebookEdit ('' nếu không có). */
+function editPath(input: unknown): string {
+  const o = (input ?? {}) as { file_path?: unknown; notebook_path?: unknown }
+  return typeof o.file_path === 'string' ? o.file_path : typeof o.notebook_path === 'string' ? o.notebook_path : ''
+}
+
+/** Câu từ chối khi lệnh Bash / PowerShell của phiên chính ghi vào file code; không có đích xấu thì ''. */
+function shellWriteDeny(bad: string[]): string {
+  if (!bad.length) return ''
+  const shown = bad.map(x => x || '(đích không rõ)').slice(0, 3).join(', ')
+  return `[${P}] Phiên điều phối không tự ghi vào file code (kể cả qua Bash): ${shown}. Giao việc bằng tool ${TOOL} (cho_sua=true). Được ghi thẳng vào thư mục tạm, memory, file tài liệu; rm / mv / mkdir / git commit không bị chặn. Người dùng có thể tắt bằng /conductor off.`
+}
+
+/** Phiên chính (không agentId, không phải worker, conductor đang bật) gọi tool sửa file ngoài vùng cho phép (tạm / memory / tài liệu) → chặn. */
+async function blocksEdit($: Api, tool: string, agentId: string | undefined, path: string): Promise<boolean> {
   if (agentId || !EDIT_TOOLS.has(tool) || (await isWorker($))) return false
-  return await read($, enabled)
+  if (!(await read($, enabled))) return false
+  return !path || !isAllowedPath(path, await pathCtx($))
+}
+
+// ---- Chế độ AFK: người dùng vắng, điều phối làm liên tục; plugin tự gửi lời nhắc tiếp ----
+
+const AFK_REVIEW = `Có code đã sửa nhưng chưa review: giao ${TOOL} loai='review' kiểm diff và xử lý kết quả trước khi sang phần sau.`
+
+/** Bật / tắt AFK. Tắt có lý do thì ghi lý do (pane hiện mờ) và toast. */
+async function setAfk($: Api, isOn: boolean, reason = ''): Promise<void> {
+  const cur = await read($, afk)
+  if (cur.on === isOn) return
+  if (isOn) {
+    const now = await $.clock.now()
+    await update($, afk, () => ({ ...AFK_OFF, on: true, startedAt: now, rulesSent: false, calls: 0, errCount: 0 }))
+  } else {
+    await update($, afk, s => ({ ...s, on: false, waitUntil: 0, reason }))
+    if (reason) notify($, `AFK đã tắt: ${reason}`)
+  }
+  await update($, tick, n => n + 1)
+}
+
+/** Gửi một lời nhắc tự tiếp (gộp nhắc review khi còn code chưa review; lần đầu kèm AFK_RULES). Xoá waitUntil, đặt lại số tool. */
+async function afkContinue($: Api): Promise<void> {
+  const s = await read($, afk)
+  if (!s.on) return
+  const parts = [AFK_CONTINUE]
+  if (await read($, dirty)) parts.push(AFK_REVIEW)
+  if (!s.rulesSent) parts.push(AFK_RULES)
+  const now = await $.clock.now()
+  await update($, afk, c => ({ ...c, turns: c.turns + 1, calls: 0, delegCalls: 0, delegOk: false, waitUntil: 0, fallbackAt: 0, fallbackFrom: 0, rulesSent: true, inTurn: true, activeAt: now }))
+  void $.prompt.submit({ text: parts.join('\n\n') }).catch(() => afkSubmitFailed($).catch(() => undefined))
+}
+
+/** Gửi lời nhắc tự tiếp lỗi: thử lại sau 1 / 5 / 15 phút (dùng chung errCount với lượt lỗi), hết lượt thử thì tắt AFK. */
+async function afkSubmitFailed($: Api): Promise<void> {
+  const s = await read($, afk)
+  if (!s.on) return
+  const n = s.errCount ?? 0
+  const delay = AFK_RETRY_MS[n]
+  if (delay === undefined) return setAfk($, false, `gửi lời nhắc tự tiếp lỗi ${n + 1} lần liền`)
+  const now = await $.clock.now()
+  await update($, afk, c => ({ ...c, errCount: n + 1, waitUntil: now + delay, inTurn: false }))
+}
+
+/** Tài khoản đang đăng nhập đã hết quota (một cửa sổ 100%): giờ dùng lại được + 1 phút (chưa biết giờ thì 30 phút); còn quota thì undefined. */
+function activeQuotaWait(list: Account[], now: number): number | undefined {
+  const raw = list.find(a => a.active)
+  if (!raw || !raw.hasUsage) return undefined
+  const a = effective(raw, now)
+  if ((a.h5 ?? 0) < 100 && (a.d7 ?? 0) < 100) return undefined
+  const at = readyAt(a)
+  return at !== undefined ? at + 60_000 : now + AFK_QUOTA_WAIT_MS
+}
+
+/** Còn subagent / việc nền đang chạy (nút 'run' khác main): engine sẽ gọi lại khi chúng xong, không nhắc. */
+async function hasRunningNodes($: Api): Promise<boolean> {
+  const t = await read($, tree)
+  return Object.values(t).some(n => n.id !== 'main' && n.state === 'run')
+}
+
+/**
+ * Lượt phiên chính kết thúc khi AFK bật. Trả true nếu AFK đã xử lý (khi đó không gửi nhắc review riêng).
+ * aborted → tắt; quá afkMaxHours → tắt; error → chờ quota hoặc thử lại sau 1 / 5 / 15 phút rồi tắt;
+ * answer → (đang chờ thì thôi) đếm lượt không gọi tool (2 lượt tự tiếp liền thì tắt), còn việc nền thì thôi, không thì tự tiếp.
+ */
+async function afkOnTurn($: Api, reason: unknown, aborted: boolean): Promise<boolean> {
+  const s = await read($, afk)
+  if (!s.on) return false
+  const now = await $.clock.now()
+  if (aborted) {
+    await setAfk($, false, 'người dùng bấm Stop')
+    return true
+  }
+  if (CFG.afkMaxMs > 0 && now - s.startedAt > CFG.afkMaxMs) {
+    await setAfk($, false, `quá ${CFG.afkMaxMs / 3_600_000} giờ (afkMaxHours)`)
+    return true
+  }
+  if (reason === 'error') {
+    const wait = activeQuotaWait(await read($, accounts), now)
+    if (wait !== undefined) {
+      await update($, afk, c => ({ ...c, waitUntil: wait }))
+      return true
+    }
+    const n = s.errCount ?? 0
+    const delay = AFK_RETRY_MS[n]
+    if (delay === undefined) {
+      await setAfk($, false, `lượt lỗi ${n + 1} lần liền`)
+      return true
+    }
+    await update($, afk, c => ({ ...c, errCount: n + 1, waitUntil: now + delay }))
+    return true
+  }
+  if (reason !== 'answer') {
+    // Lý do lạ: không rõ lượt có xong thật không → không gửi ngay, để mốc dự phòng (afkTick) quyết.
+    await update($, afk, c => ({ ...c, fallbackAt: now + AFK_FALLBACK_MS, fallbackFrom: now }))
+    return true
+  }
+  if (s.waitUntil > now) return true // đang chờ quota / thử lại: không tự tiếp, không tính lượt rỗi / lượt đốt quota
+  const idle = s.turns > 0 && (s.calls ?? 0) === 0 ? s.idleTurns + 1 : 0
+  if (idle >= 2) {
+    await setAfk($, false, 'hai lượt tự tiếp liền không gọi tool nào')
+    return true
+  }
+  // Phanh đốt quota: lượt tự tiếp có giao việc mà không việc nào thành công thì đếm; có việc xong / làm bằng tool khác thì về 0.
+  const burn = (s.delegCalls ?? 0) > 0 ? (s.delegOk ? 0 : s.turns > 0 ? (s.burnTurns ?? 0) + 1 : (s.burnTurns ?? 0)) : (s.calls ?? 0) > 0 ? 0 : (s.burnTurns ?? 0)
+  if (burn >= AFK_BURN_MAX) {
+    await setAfk($, false, `${AFK_BURN_MAX} lượt tự tiếp liền giao việc mà không việc nào thành công`)
+    return true
+  }
+  await update($, afk, c => ({ ...c, idleTurns: idle, errCount: 0, burnTurns: burn, delegCalls: 0, delegOk: false }))
+  if (await hasRunningNodes($)) {
+    // Engine thường gọi lại khi nút xong; phòng khi không: mốc dự phòng 10 phút (afkTick).
+    await update($, afk, c => ({ ...c, fallbackAt: now + AFK_FALLBACK_MS, fallbackFrom: now }))
+    return true
+  }
+  await afkContinue($)
+  return true
+}
+
+/**
+ * Nhịp mỗi phút: quá afkMaxHours thì tắt; đang trong lượt thì thôi; hết thời gian chờ thì tự tiếp đúng một lần (afkContinue xoá waitUntil);
+ * tới mốc dự phòng mà phiên rảnh: còn subagent thật chạy thì gia hạn (tối đa 60 phút từ lần đặt), không thì tự tiếp.
+ */
+async function afkTick($: Api): Promise<void> {
+  const s = await read($, afk)
+  if (!s.on) return
+  const now = await $.clock.now()
+  if (CFG.afkMaxMs > 0 && now - s.startedAt > CFG.afkMaxMs) return setAfk($, false, `quá ${CFG.afkMaxMs / 3_600_000} giờ (afkMaxHours)`)
+  if (s.inTurn) {
+    // Cờ kẹt: im quá AFK_STUCK_MS mà không còn nút chạy (worker dài còn chạy thì không đụng) → xoá cờ và tự tiếp.
+    if (now - (s.activeAt ?? now) <= AFK_STUCK_MS || (await hasRunningNodes($))) return
+    await update($, afk, c => ({ ...c, inTurn: false }))
+    return afkContinue($)
+  }
+  if (s.waitUntil > 0 && now >= s.waitUntil) return afkContinue($)
+  const at = s.fallbackAt ?? 0
+  if (!(at > 0 && now >= at)) return
+  const from = s.fallbackFrom || at - AFK_FALLBACK_MS
+  if (now - from < AFK_FALLBACK_MAX_MS && (await hasRunningSubagent($))) {
+    const until = Math.min(now + AFK_FALLBACK_MS, from + AFK_FALLBACK_MAX_MS)
+    await update($, afk, c => ({ ...c, fallbackAt: until }))
+    return
+  }
+  await afkContinue($)
+}
+
+/** Một lần giao việc (giao_viec / Agent) ở phiên chính khi AFK bật: thành công thì xoá đếm phanh đốt quota. */
+async function afkCountDeleg($: Api, ok: boolean): Promise<void> {
+  if (!(await read($, afk)).on) return
+  const now = await $.clock.now()
+  await update($, afk, c => ({ ...c, activeAt: now, delegCalls: (c.delegCalls ?? 0) + 1, ...(ok ? { delegOk: true, burnTurns: 0 } : {}) }))
+}
+
+/** Còn subagent thật (Agent) đang chạy: mốc dự phòng được gia hạn. */
+async function hasRunningSubagent($: Api): Promise<boolean> {
+  const t = await read($, tree)
+  return Object.values(t).some(n => n.kind === 'subagent' && n.state === 'run')
+}
+
+/** Một lần gọi tool ở phiên chính khi AFK bật (để phanh hai lượt tự tiếp liền không làm gì). */
+async function afkCountCall($: Api): Promise<void> {
+  if (!(await read($, afk)).on) return
+  const now = await $.clock.now()
+  await update($, afk, c => ({ ...c, activeAt: now, calls: (c.calls ?? 0) + 1 }))
 }
 
 export const register: Register = (on, options) => {
@@ -1012,7 +1329,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     if (await isWorker($)) return next(e)
-    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | clear | don | update | reload' })
+    await $.command.register({ name: P, description: 'Điều phối: /conductor panel | status | on | off | afk [on|off] | clear | don | update | reload' })
     await $.tool.register({
       name: TOOL,
       description: TOOL_DESCRIPTION,
@@ -1027,7 +1344,7 @@ export const register: Register = (on, options) => {
               "lam (mặc định): làm việc, cho_sua quyết định có sửa file. review: kiểm git diff, luôn chỉ đọc, mặc định cùng mức với lần sửa gần nhất. tra-cuu: tìm code / đọc tài liệu, chỉ đọc, mặc định nhe. y-kien: ý kiến thứ hai, chỉ đọc, mặc định kho.",
           },
           muc: { type: 'string', enum: ['nhe', 'thuong', 'kho'], description: 'nhe=haiku, thuong=sonnet, kho=opus. Bỏ trống: lam → thuong; review → mức lần sửa gần nhất (không có thì thuong); tra-cuu → nhe; y-kien → kho.' },
-          cho_sua: { type: 'boolean', description: "Chỉ với loai='lam': true cho worker sửa file (acceptEdits); mặc định false (chỉ đọc). Bị bỏ qua với review / tra-cuu / y-kien." },
+          cho_sua: { type: 'boolean', description: "Chỉ với loai='lam': true cho worker sửa file; mặc định false (chỉ đọc: tắt Edit/Write, vẫn chạy được lệnh, build, test). Mọi worker chạy --permission-mode auto (cấu hình workerPermission). Bị bỏ qua với review / tra-cuu / y-kien." },
           tai_khoan: { type: 'number', description: 'Số tài khoản cswap; bỏ trống để plugin tự chọn. Làm tiếp phiên cũ thì truyền đúng tài khoản cũ.' },
           tiep_phien: { type: 'string', description: 'session_id của lượt worker bị ngắt, để làm tiếp thay vì bắt đầu lại.' },
         },
@@ -1051,7 +1368,7 @@ export const register: Register = (on, options) => {
     })
     await $.tool.register({
       name: TOOL_ASK,
-      description: `Ghi / cập nhật danh sách câu hỏi đang chờ người dùng trả lời (hiện trong khối VIỆC CHỜ của pane; người dùng cũng tự bấm ✓ để đánh dấu xong). ${QUESTION_RULE} Trả về các câu còn mở kèm id.`,
+      description: `Ghi nhớ câu hỏi chờ người dùng (khối VIỆC CHỜ của pane; người dùng cũng tự bấm ✓ để đánh dấu xong). KHÔNG dùng thay AskUserQuestion: chỉ dùng khi AskUserQuestion không dùng được, hoặc người dùng bỏ qua / hoãn câu hỏi. ${QUESTION_RULE} Trả về các câu còn mở kèm id.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -1060,6 +1377,16 @@ export const register: Register = (on, options) => {
           xoa_het: { type: 'boolean', description: 'true: xoá mọi câu hỏi đang chờ (làm trước them / xong).' },
         },
         required: [],
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: TOOL_AFK,
+      description: `Chỉ dùng khi chế độ AFK đang bật và đã hết việc làm được: tắt AFK, rồi nhận lời dặn viết báo cáo và đưa các câu hỏi còn chờ lên AskUserQuestion.`,
+      inputSchema: {
+        type: 'object',
+        properties: { tom_tat: { type: 'string', description: 'Tóm tắt ngắn: đã xong gì, phần chưa làm.' } },
+        required: ['tom_tat'],
       },
       isDeferred: false,
     })
@@ -1076,6 +1403,8 @@ export const register: Register = (on, options) => {
     await quiet(update($, updatePhase, p => (p === 'done' || (p === 'busy' && !updating) ? '' : p)))
     void checkUpdate($) // đã là phiên chính (worker thoát sớm ở đầu hook); mỗi phiên mở hỏi mạng một lần
     if (CFG.openPanel) void $.ui.open({ id: PANE, title: 'Conductor' }).catch(() => undefined)
+    // Reload / mở lại: lượt cũ (nếu có) đã bị cắt, không còn turn.complete nào tắt cờ.
+    await quiet(update($, afk, c => (c.inTurn ? { ...c, inTurn: false } : c)))
     // Mỗi session.start đăng ký lại: huỷ hẹn giờ cũ trước để không chồng.
     for (const h of timers.splice(0)) {
       try {
@@ -1089,6 +1418,7 @@ export const register: Register = (on, options) => {
       $.clock.every(60_000, () => {
         void (async () => {
           await refreshAccounts($)
+          await afkTick($) // AFK giữ qua reload: hẹn giờ đăng ký lại ở đây
           await update($, tick, n => n + 1)
         })().catch(() => undefined)
       }),
@@ -1131,6 +1461,11 @@ export const register: Register = (on, options) => {
   // đồng thời theo dõi review: có sửa file → chưa review; reviewer chạy xong → đã review.
   on('tool.call', async ($, e, next) => {
     if (await isWorker($)) return next(e)
+    if (!e.agentId) {
+      // AFK: người dùng vắng thì phiên chính không hỏi được; mọi lần gọi tool được đếm (phanh lượt rỗi).
+      if (e.tool === ASK_TOOL && (await read($, afk)).on) return { deny: AFK_ASK_DENY }
+      await quiet(afkCountCall($))
+    }
     if (e.tool === 'Agent' || e.tool === TOOL_FULL) {
       // Subagent: chèn SUB_RULES vào đầu prompt (system prompt không phân biệt được phiên chính / subagent).
       const sent = e.tool === 'Agent' && (await read($, enabled)) ? withSubRules(e) : e
@@ -1150,6 +1485,12 @@ export const register: Register = (on, options) => {
         const bodies = [r.text, r.result, JSON.stringify(r.result ?? '')].filter((x): x is string => typeof x === 'string')
         if (bodies.some(b => /\[conductor\] review · [^\n]* · xong · /.test(b))) await markReviewed($)
       }
+      if (!e.agentId) {
+        // Phanh đốt quota: giao_viec chỉ tính thành công khi dòng đầu báo "xong" (từ chối / lỗi / treo đều không).
+        const r = res as { result?: unknown; text?: unknown }
+        const done = e.tool === 'Agent' || [r.text, r.result].some(b => typeof b === 'string' && /\[conductor\] [^\n]* · xong · /.test(b)) || /\[conductor\] [^\n]* · xong · /.test(JSON.stringify(r.result ?? ''))
+        await quiet(afkCountDeleg($, !failed && done))
+      }
       return res
     }
     const nodeId = e.agentId ?? 'main'
@@ -1160,10 +1501,9 @@ export const register: Register = (on, options) => {
       const failed = res.deny !== undefined || !!res.isError
       await quiet(endStep($, nodeId, stepId, failed ? 'err' : 'ok'))
       if (!failed && EDIT_TOOLS.has(e.tool)) {
-        const inp = e as unknown as { file_path?: unknown; notebook_path?: unknown }
-        const path = typeof inp.file_path === 'string' ? inp.file_path : typeof inp.notebook_path === 'string' ? inp.notebook_path : ''
-        // Chỉ sửa tài liệu thì không cần review; không rõ đường dẫn → coi là code.
-        if (!path || !isDocFile(path)) {
+        const path = editPath(e)
+        // Chỉ sửa tài liệu / file tạm / memory thì không cần review; không rõ đường dẫn → coi là code.
+        if (!path || !isAllowedPath(path, await pathCtx($))) {
           nudges = 0
           await update($, dirty, () => true)
           await refreshStatus($)
@@ -1185,6 +1525,12 @@ export const register: Register = (on, options) => {
       onDismiss: id => void dismissJob($, id),
       onUpdate: () => void runUpdate($).catch(() => undefined),
       onReload: () => void guardedReload($, RELOAD_FAIL),
+      onAfk: () =>
+        void (async () => {
+          const willOn = !(await read($, afk)).on
+          if (willOn && !(await read($, enabled))) return notify($, 'Điều phối đang tắt: /conductor on rồi mới bật AFK.')
+          await setAfk($, willOn, willOn ? '' : 'người dùng tắt')
+        })().catch(() => undefined),
     }),
   )
 
@@ -1226,17 +1572,26 @@ export const register: Register = (on, options) => {
 
   // Chặn Edit/Write/NotebookEdit ở phiên chính (API 2.1.325 không còn cách ẩn tool khỏi danh sách); subagent vẫn dùng được.
   on('tool.check', async ($, e, next) => {
-    if (!(await blocksEdit($, e.tool, e.agentId))) return next(e)
+    if (!EDIT_TOOLS.has(e.tool) || !(await blocksEdit($, e.tool, e.agentId, editPath((e as { input?: unknown }).input)))) return next(e)
     return { decision: 'deny' as const, reason: EDIT_DENY }
   })
-  on('tool.call', { tool: 'Edit' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId)) ? { deny: EDIT_DENY } : next(e)))
-  on('tool.call', { tool: 'Write' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId)) ? { deny: EDIT_DENY } : next(e)))
-  on('tool.call', { tool: 'NotebookEdit' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId)) ? { deny: EDIT_DENY } : next(e)))
+  on('tool.call', { tool: 'Edit' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId, editPath(e))) ? { deny: EDIT_DENY } : next(e)))
+  on('tool.call', { tool: 'Write' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId, editPath(e))) ? { deny: EDIT_DENY } : next(e)))
+  on('tool.call', { tool: 'NotebookEdit' }, async ($, e, next) => ((await blocksEdit($, e.tool, e.agentId, editPath(e))) ? { deny: EDIT_DENY } : next(e)))
 
-  // Phiên chính không được lách bằng Bash để ghi / sửa file: giao bằng giao_viec.
+  // Phiên chính không được ghi nội dung vào file code qua Bash (chuyển hướng, tee, sed -i, Set-Content…, git apply, patch): giao bằng giao_viec.
+  // rm / mv / cp / mkdir / git commit… không chặn ở đây (hệ thống quyền của Claude Code đã xét). Ghi vào thư mục tạm / memory / tài liệu được phép.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    if (e.agentId || !BASH_WRITE.test(e.command) || (await isWorker($)) || !(await read($, enabled))) return next(e)
-    return { deny: `[${P}] Phiên điều phối không tự ghi/sửa file (kể cả qua Bash). Giao việc bằng tool ${TOOL} (cho_sua=true). Người dùng có thể tắt bằng /conductor off.` }
+    if (e.agentId || (await isWorker($)) || !(await read($, enabled))) return next(e)
+    const deny = shellWriteDeny(bashWriteTargets(e.command, await pathCtx($)))
+    return deny ? { deny } : next(e)
+  })
+  // Cùng chốt cho tool PowerShell (cú pháp PowerShell: backtick thoát, \ là chữ thường).
+  on('tool.call', { tool: 'PowerShell' }, async ($, e, next) => {
+    if (e.agentId || (await isWorker($)) || !(await read($, enabled))) return next(e)
+    const command = String((e as { command?: unknown }).command ?? '')
+    const deny = shellWriteDeny(bashWriteTargets(command, await pathCtx($), 'powershell'))
+    return deny ? { deny } : next(e)
   })
 
   // Todo list của phiên điều phối: chép input TodoWrite vào atom `todos` khi lời gọi thành công (chỉ phiên chính, không subagent / worker).
@@ -1258,6 +1613,41 @@ export const register: Register = (on, options) => {
     return res
   })
 
+  // AFK bật: nối AFK_RULES (dạng context, sau tin nhắn) vào tin nhắn người dùng gõ ở phiên chính. Không đụng lệnh /,
+  // lời nhắc của plugin (kể cả lời nhắc tự tiếp), thông báo việc nền; không đổi system prompt (giữ prompt cache).
+  on('prompt.submit', async ($, e, next) => {
+    const kind = (e.origin as { kind?: unknown } | undefined)?.kind
+    if (await isWorker($)) return next(e)
+    // Mọi nguồn (người gõ, lời nhắc plugin, việc nền) mở một lượt của phiên chính: nhịp phút không tự tiếp chồng lên.
+    // Lệnh / chạy cục bộ, không mở lượt mô hình nên không bật (bật thì không có turn.complete để tắt).
+    const s0 = e.command ? undefined : await read($, afk)
+    const opened = s0?.on === true
+    const wasInTurn = s0?.inTurn === true
+    if (opened) {
+      const now = await $.clock.now()
+      await quiet(update($, afk, c => ({ ...c, inTurn: true, activeAt: now, fallbackAt: 0, fallbackFrom: 0 })))
+    }
+    // Lời nhắc không vào được (next ném lỗi / trả drop): không có lượt nào để turn.complete tắt cờ → trả về giá trị cũ.
+    const rollback = async () => {
+      if (!opened) return
+      const now = await $.clock.now()
+      await quiet(update($, afk, c => ({ ...c, inTurn: wasInTurn, ...(!wasInTurn && c.on ? { fallbackAt: now + AFK_FALLBACK_MS, fallbackFrom: now } : {}) })))
+    }
+    let arg = e
+    if (!e.command && (kind === 'composer' || kind === 'bridge') && (await read($, afk)).on) {
+      await quiet(update($, afk, c => ({ ...c, rulesSent: true })))
+      arg = { ...e, context: [...(e.context ?? []), AFK_RULES] }
+    }
+    try {
+      const res = await next(arg)
+      if (res.drop !== undefined) await rollback()
+      return res
+    } catch (err) {
+      await rollback()
+      throw err
+    }
+  })
+
   // Một hook turn.complete duy nhất (engine không cho đăng ký hai lần không matcher):
   // - có agentId: subagent xong / lỗi / bị dừng (thay agent.report đã bỏ ở 2.1.325) → đóng nút theo lý do kết thúc lượt;
   // - không có: hết lượt của phiên chính mà còn code chưa review → tự xếp một lượt nhắc (tối đa MAX_NUDGES lần mỗi lần sửa).
@@ -1271,6 +1661,11 @@ export const register: Register = (on, options) => {
       if (end) await quiet(endNode($, e.agentId, end))
       return res
     }
+    // AFK bật: tự tiếp (gộp nhắc review vào cùng một lời nhắc), chờ quota / thử lại sau lỗi, hoặc phanh.
+    const ev = e as { reason?: unknown; isAborted?: unknown }
+    const aborted = ev.isAborted === true || ev.reason === 'aborted'
+    await quiet(update($, afk, c => (c.inTurn ? { ...c, inTurn: false } : c)))
+    if (await afkOnTurn($, ev.reason, aborted).catch(() => false)) return res
     if (e.reason !== 'answer') return res
     if (!(await read($, enabled)) || !(await read($, dirty))) {
       nudges = 0
@@ -1285,10 +1680,21 @@ export const register: Register = (on, options) => {
   // Không cho kết thúc khi còn code chưa review (nơi chính sách tổ chức không bỏ qua classic.*).
   on('classic.Stop', async ($, e, next) => {
     if (await isWorker($)) return next(e)
-    if (e.stop_hook_active || !(await read($, enabled)) || !(await read($, dirty))) return next(e)
+    // AFK bật: lời nhắc tự tiếp đã gộp nhắc review, không chặn thêm.
+    if (e.stop_hook_active || !(await read($, enabled)) || !(await read($, dirty)) || (await read($, afk)).on) return next(e)
     return {
-      block: `[${P}] Có code đã sửa nhưng chưa review. Giao ${TOOL} loai='review' kiểm diff trước khi kết thúc; không giao được thì hỏi người dùng (hoặc dùng subagent conductor:reviewer nếu họ đồng ý), hay người dùng gõ /conductor off.`,
+      block: `[${P}] Có code đã sửa nhưng chưa review. Giao ${TOOL} loai='review' kiểm diff trước khi kết thúc; không giao được thì hỏi người dùng bằng AskUserQuestion (đáp án: chờ tới giờ đặt lại, dùng subagent conductor:reviewer, đổi tài khoản), hay người dùng gõ /conductor off.`,
     }
+  })
+
+  // Số quota Claude Code đang hiển thị (tài khoản đang đăng nhập): ghi vào quota chung, không gọi thêm API.
+  // Worker và subagent không ghi (worker đã có rate_limit_event, ghi đúng tài khoản của nó).
+  on('session.measure', { changed: 'rateLimits' }, async ($, e, next) => {
+    const res = await next(e)
+    if (!e.changed?.includes('rateLimits') || (e as { agentId?: unknown }).agentId || (await isWorker($))) return res
+    const live = parseMeasure(e.rateLimits)
+    if (live) await recordLive($, live, (list, now) => measureTarget(list, live, now))
+    return res
   })
 
   // Tool giao việc qua cswap.
@@ -1319,26 +1725,55 @@ export const register: Register = (on, options) => {
             ? (await read($, lastEditMuc)) || DEFAULT_MUC.review
             : DEFAULT_MUC[loai]
     const model = CFG.model[muc] ?? 'sonnet'
-    const prefix = loai === 'review' ? REVIEW_PREFIX : loai === 'tra-cuu' ? LOOKUP_PREFIX : loai === 'y-kien' ? OPINION_PREFIX : ''
+    const prefix = loai === 'review' ? REVIEW_PREFIX : loai === 'tra-cuu' ? LOOKUP_PREFIX : loai === 'y-kien' ? OPINION_PREFIX : canEdit ? '' : READONLY_PREFIX
     // Làm tiếp phiên cũ thì phiên đó đã có lời dặn gốc: chỉ gửi chỉ dẫn làm tiếp.
     const prompt = prefix && !input.tiep_phien ? `${prefix}\n\n${loai === 'review' ? 'Ghi chú của điều phối:\n' : ''}${input.viec}` : input.viec
 
     const err = await refreshAccounts($) // dùng bản quota chung; chỉ đọc khi quá TTL và không đang lùi
     if (err) {
       await release()
-      return text(`Không giao được: không đọc được quota từ cswap (${err}). KHÔNG tự chuyển sang subagent: hỏi người dùng (lý do, thử lại sau, hoặc dùng subagent trên tài khoản điều phối) trừ khi họ đã đồng ý trong hội thoại này.`)
+      if ((await read($, afk)).on) {
+        const until = (await $.clock.now()) + AFK_QUOTA_WAIT_MS
+        await update($, afk, c => ({ ...c, waitUntil: until }))
+        return text(`Không giao được: không đọc được quota từ cswap (${err}). [AFK] Người dùng đang vắng: KHÔNG hỏi. Tự làm phần làm được bằng subagent nếu tài khoản điều phối còn quota; không thì kết thúc lượt, plugin sẽ tự gọi tiếp lúc ${fmtHm(until)}.`)
+      }
+      return text(`Không giao được: không đọc được quota từ cswap (${err}). KHÔNG tự chuyển sang subagent: hỏi người dùng bằng AskUserQuestion (đáp án: "Thử lại sau ít phút" (Khuyên dùng), "Dùng subagent trên tài khoản điều phối", "Đổi tài khoản") trừ khi họ đã đồng ý trong hội thoại này.`)
     }
-    const { account, why } = pickAccount(await read($, accounts), input.tai_khoan, await readPrio($))
+    const prio = await readPrio($)
+    let picked = pickAccount(await read($, accounts), input.tai_khoan, prio, await $.clock.now())
+    if (!picked.account && picked.quota) {
+      // Trước khi từ chối vì quota: đọc lại cswap đúng một lần (bỏ TTL, vẫn tôn trọng lùi / khoá / 60 giây từ lần thử gần nhất), rồi chọn lại.
+      await refreshAccounts($, true, { silent: true, fresh: false })
+      picked = pickAccount(await read($, accounts), input.tai_khoan, prio, await $.clock.now())
+    }
+    const { account, why } = picked
     if (!account) {
       await release()
-      return text(
-        `Không giao được: ${why}. KHÔNG tự chuyển sang subagent: hỏi người dùng một câu ngắn nêu lý do và các lựa chọn (chờ đặt lại lúc HH:mm giờ Việt Nam, dùng subagent trên tài khoản điều phối, hạ mức), trừ khi họ đã đồng ý dùng subagent trong hội thoại này.`,
-      )
+      const now = await $.clock.now()
+      if ((await read($, afk)).on) {
+        // AFK: không hỏi người dùng; đặt giờ tự tiếp = giờ dùng lại được sớm nhất + 1 phút (chưa biết thì 30 phút).
+        const until = picked.waitUntil !== undefined ? picked.waitUntil + 60_000 : now + AFK_QUOTA_WAIT_MS
+        await update($, afk, c => ({ ...c, waitUntil: until }))
+        return text(
+          [
+            `Không giao được: ${why}.`,
+            ...(await read($, accounts)).map(a => accountLine(a, prio, now)),
+            '',
+            `[AFK] Người dùng đang vắng: KHÔNG hỏi. Tài khoản điều phối còn quota thì tự làm phần làm được bằng subagent (conductor:coder / batch / reviewer / search); không thì kết thúc lượt, plugin sẽ tự gọi tiếp lúc ${fmtWhen(until, now)}.`,
+          ].join('\n'),
+        )
+      }
+      return text(refusalText(picked, await read($, accounts), prio, now))
     }
     if (canEdit) await update($, lastEditMuc, () => muc) // mức mặc định của review kế tiếp
 
     const argv = ['cswap', 'run', String(account.number), '--', '-p', '--model', model, '--output-format', 'stream-json', '--verbose']
-    if (canEdit) argv.push('--permission-mode', 'acceptEdits')
+    if (CFG.workerPermission === 'auto') {
+      // Mọi worker chạy auto (bộ kiểm an toàn và deny rule của người dùng vẫn hiệu lực). Chỉ đọc thì tắt tool sửa file;
+      // --disallowedTools nhận nhiều giá trị nên đặt ngay trước một cờ khác (prompt đi qua stdin, không có tham số vị trí).
+      if (!canEdit) argv.push('--disallowedTools', 'Edit,Write,NotebookEdit', ...READONLY_DENY_BASH)
+      argv.push('--permission-mode', 'auto')
+    } else if (canEdit) argv.push('--permission-mode', 'acceptEdits') // hành vi cũ
     if (input.tiep_phien) argv.push('--resume', input.tiep_phien)
 
     const nodeId = `cli-${e.tool_use_id || ++stepSeq}`
@@ -1413,6 +1848,8 @@ export const register: Register = (on, options) => {
           lastBeat = now
           await journal($, jobs => patchLive(jobs, jobId, { workerSession: id, beatAt: now }))
         },
+        // Quota trực tiếp của đúng tài khoản worker đang chạy.
+        rateLimit: live => recordLive($, live, () => account.number),
       })
       await quiet(endNode($, nodeId, w.how === 'xong' ? 'ok' : w.how === 'loi' ? 'err' : 'hang', w.cost))
       const gitStatus = await gitLines($)
@@ -1527,6 +1964,25 @@ export const register: Register = (on, options) => {
     return { result: [...note, `Câu hỏi còn chờ người dùng (${open.length}):`, ...open.map(q => `- ${q.id}: ${q.text}`)].join('\n') }
   })
 
+  // AFK xong: tắt AFK, dặn viết báo cáo và đưa câu hỏi còn chờ lên AskUserQuestion.
+  on('tool.call', { tool: TOOL_AFK_FULL }, async ($, e) => {
+    if (e.agentId) return { result: `Chỉ phiên điều phối dùng ${TOOL_AFK}.` }
+    if (!(await read($, afk)).on) return { result: `AFK đang không bật, không có gì để tắt. Báo kết quả cho người dùng như bình thường.` }
+    await setAfk($, false, 'đã xong việc làm được')
+    const open = await read($, questions)
+    const qs = open.length
+      ? [`Câu hỏi còn chờ (${open.length}):`, ...open.map(q => `- ${q.id}: ${q.text}`)]
+      : ['Không có câu hỏi nào còn chờ.']
+    return {
+      result: [
+        'Đã tắt AFK (người dùng sắp quay lại).',
+        'Viết báo cáo ngắn: đã xong gì; kiểm tra thế nào (lệnh, kết quả); quyết định đã tự chọn và lý do; phần chưa làm và lý do.',
+        `Rồi đưa các câu hỏi còn chờ lên AskUserQuestion (tối đa 4 câu một lần, mỗi câu 2–4 đáp án, khuyên dùng đứng đầu); câu nào đã được trả lời thì đóng bằng ${TOOL_ASK} xong=[id].`,
+        ...qs,
+      ].join('\n'),
+    }
+  })
+
   on('command.run', { command: P }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
     if (arg === 'panel' || arg === '') {
@@ -1563,9 +2019,23 @@ export const register: Register = (on, options) => {
       const n = await guardedReload($, RELOAD_FAIL, { force: !!reloadArg[1], viaHook: true })
       return { text: n > 0 ? `Còn ${n} việc đang chạy, reload sẽ dừng chúng. Gõ /conductor reload ngay để vẫn reload.` : 'Đang nạp lại plugin…' }
     }
+    const afkArg = /^afk(?:\s+(on|off|bat|tat))?$/.exec(arg)
+    if (afkArg) {
+      const want = afkArg[1] ? afkArg[1] === 'on' || afkArg[1] === 'bat' : !(await read($, afk)).on
+      if (want && !(await read($, enabled))) return { text: 'Điều phối đang tắt: bật lại bằng /conductor on rồi mới bật AFK.' }
+      await setAfk($, want, want ? '' : 'người dùng tắt')
+      return {
+        text: want
+          ? `AFK: BẬT. Giao việc rồi có thể rời máy (máy không được ngủ, cửa sổ phải mở). Tự dừng sau ${CFG.afkMaxMs / 3_600_000} giờ, khi bấm Stop, hoặc hai lượt liền không làm gì.`
+          : 'AFK: TẮT.',
+      }
+    }
     if (arg === 'on' || arg === 'off') {
       await update($, enabled, () => arg === 'on')
-      if (arg === 'off') await update($, dirty, () => false)
+      if (arg === 'off') {
+        await update($, dirty, () => false)
+        await setAfk($, false, 'tắt điều phối (/conductor off)')
+      }
       $.ui.invalidate('tool.offer')
       await refreshStatus($)
       return { text: `Điều phối: ${arg === 'on' ? 'BẬT' : 'TẮT'}. Danh sách tool của phiên chính đổi từ phiên/nén context kế tiếp.` }
@@ -1574,15 +2044,17 @@ export const register: Register = (on, options) => {
     const err = await refreshAccounts($)
     const prio = await readPrio($)
     const levelText = (num: number) => (prio[num] === 'uu-tien' ? ' · ưu tiên' : prio[num] === 'khong-dung' ? ' · không dùng' : '')
+    const nowMs = await $.clock.now().catch(() => Date.now())
     let quota = (await read($, accounts))
-      .map(
-        a =>
-          `- ${named(a.number, a.email).replace(/^t/, 'T')}${a.active ? ' · đang đăng nhập' : ''}${levelText(a.number)}: ${
-            (a.status === 'ok' || a.status === 'unavailable') && a.hasUsage
-              ? `5 giờ ${a.h5 ?? '?'}%, 7 ngày ${a.d7 ?? '?'}%`
-              : `không dùng được (${a.status})`
-          }`,
-      )
+      .map(raw => effective(raw, nowMs)) // cửa sổ đã qua giờ đặt lại tính 0%
+      .map(a => {
+        const resets = [a.h5Reset ? `5 giờ đặt lại ${fmtIso(a.h5Reset, nowMs)}` : '', a.d7Reset ? `7 ngày đặt lại ${fmtIso(a.d7Reset, nowMs)}` : ''].filter(Boolean).join(', ')
+        return `- ${named(a.number, a.email).replace(/^t/, 'T')}${a.active ? ' · đang đăng nhập' : ''}${levelText(a.number)}: ${
+          (a.status === 'ok' || a.status === 'unavailable') && a.hasUsage
+            ? `5 giờ ${a.h5 ?? '?'}%, 7 ngày ${a.d7 ?? '?'}%${resets ? ` (${resets})` : ''}`
+            : `không dùng được (${a.status})`
+        }`
+      })
       .join('\n')
     if (err) quota = `Không đọc được cswap: ${err}${quota ? `\n(số liệu cũ)\n${quota}` : ''}`
     const retryAt = await read($, quotaRetryAt)
