@@ -1,6 +1,6 @@
 {
   "name": "conductor",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap; chế độ AFK làm liên tục khi người dùng vắng; pane cây điều phối.",
   "types": "./types/index.d.ts",
   "network": {
@@ -72,6 +72,12 @@
       "title": "Chế độ quyền của worker",
       "description": "'auto' (mặc định): mọi worker chạy --permission-mode auto như phiên điều phối (bộ kiểm an toàn và deny rule vẫn hiệu lực), việc chỉ đọc tắt Edit/Write. 'acceptEdits': hành vi cũ (worker sửa file dùng acceptEdits, worker chỉ đọc chạy chế độ mặc định). Giá trị khác coi là 'auto'.",
       "default": "auto"
+    },
+    "reviewNheMaxDong": {
+      "type": "number",
+      "title": "Số dòng tối đa của thay đổi nhẹ (không cần review)",
+      "description": "Thay đổi nhỏ (tổng cộng dồn không quá chừng này dòng, tối đa 2 file, không tạo / xoá file, không chạm vùng nhạy cảm) thì không bắt review, chỉ chạy build + test. 0 = luôn review.",
+      "default": 10
     },
     "afkMaxHours": {
       "type": "number",

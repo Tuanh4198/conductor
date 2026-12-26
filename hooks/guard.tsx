@@ -57,6 +57,9 @@ function inScratch(n: string, ctx: PathCtx): boolean {
   return (ctx.temps ?? []).some(t => !!t && under(n, normalize(t)))
 }
 
+/** Đường dẫn (thô) thuộc thư mục tạm / memory: không bao giờ tính là sửa repo. */
+export const isScratchPath = (path: string, ctx: PathCtx = {}): boolean => !!path && inScratch(normalize(path, ctx.cwd), ctx)
+
 /**
  * Đích ghi có thuộc vùng cho phép không: thư mục tạm, memory (~/.claude/projects/x/memory/), hoặc file tài liệu (isDocFile).
  * Biến đầu đường dẫn: $TEMP / $TMP / $TMPDIR (cả ${X}, $env:X, %X%) là thư mục tạm; biến gán ngay trong lệnh (`vars`) thì thay vào;

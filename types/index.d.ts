@@ -6,6 +6,26 @@ export type ConductorStep = {
   state: 'run' | 'ok' | 'err'
 }
 
+/** Mức rủi ro của code đã sửa mà chưa review: '' chưa có, 'nhe' không cần review, 'thuong' / 'cao' phải review. */
+export type RiskLevel = '' | 'nhe' | 'thuong' | 'cao'
+
+/** Rủi ro cộng dồn của một loạt thay đổi (mức chỉ tăng). */
+export type RiskState = {
+  level: RiskLevel
+  /** Tổng số dòng đổi biết được. */
+  lines: number
+  /** File code đã đổi (giữ có giới hạn, đủ để biết đã quá số file của mức nhẹ). */
+  files: string[]
+  /** Lý do của mức hiện tại (file nhạy cảm, số dòng…). */
+  reason: string
+}
+
+/**
+ * Sổ rủi ro chưa review. `seq` tăng mỗi lần ghi nhận; `mark` là `seq` lúc review gần nhất bắt đầu.
+ * Mỗi phần giữ `seq` của lần ghi cuối; review xong chỉ xoá các phần có `seq` không quá mốc của nó.
+ */
+export type RiskLog = { seq: number; mark: number; parts: { seq: number; risk: RiskState }[] }
+
 /** Loại việc của `giao_viec`: lam (mặc định, có thể sửa file), review / tra-cuu / y-kien (luôn chỉ đọc). */
 export type JobKind = 'lam' | 'review' | 'tra-cuu' | 'y-kien'
 
@@ -118,6 +138,8 @@ export type AfkState = {
   /** Lượt hiện tại: số lần gọi giao_viec / Agent, và đã có cái nào thành công chưa. */
   delegCalls?: number
   delegOk?: boolean
+  /** afk_xong đã bị từ chối một lần vì TodoWrite còn mục dở (lần gọi sau thì cho qua); người dùng gửi tin mới thì đặt lại. */
+  finishRefused?: boolean
 }
 
 /**
@@ -185,10 +207,8 @@ declare module 'claude-code' {
     conductor: {
       /** Cơ chế điều phối đang bật. */
       enabled: boolean
-      /** Có code đã sửa mà reviewer chưa kiểm. */
-      dirty: boolean
-      /** Mức (muc) của lần giao_viec 'lam' có cho_sua gần nhất: mặc định mức của review. Rỗng = chưa có. */
-      lastEditMuc: string
+      /** Sổ rủi ro của code đã sửa mà chưa review; "chưa review" = rủi ro gộp từ mức thường trở lên. */
+      risk: Shaped<RiskLog>
       /** Số việc đang giao qua cswap. */
       running: number
       /** Cây điều phối, theo id nút. */

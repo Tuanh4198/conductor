@@ -3,9 +3,16 @@ import type { On } from 'claude-code'
 
 import { mergeJobs } from '../hooks/journal.tsx'
 import { applyLive, effective, keepNewerLive, measureTarget } from '../hooks/quota.tsx'
+import { parseStatus } from '../hooks/gitsnap.tsx'
+import { RISK_LOG, RISK_NONE, addRisk, changeOf, changedLineCount, clearReviewed, isHighRiskPath, logChanges, markReview, riskLine, totalRisk, workerChanges } from '../hooks/risk.tsx'
+import { isNewer } from '../hooks/tree.tsx'
 import type { QuotaAccount } from '../types'
 
 const TOOL = 'mcp__conductor__giao_viec'
+/** n dòng khác nhau, để dựng thay đổi mức thường (quá 10 dòng). */
+const LINES = (n: number, prefix = 'dòng') => Array.from({ length: n }, (_, i) => `${prefix} ${i}`).join('\n')
+/** Subagent sửa code ở mức rủi ro thường (12 dòng) → bật "chưa review". */
+const CODE_EDIT = { tool: 'Edit', file_path: 'a.ts', old_string: LINES(12, 'cũ'), new_string: LINES(12, 'mới'), agentId: 'a1' } as never
 let lastEnv: Record<string, string>[] = []
 /** Brief (stdin) mà mỗi worker nhận, theo thứ tự spawn của fakeCswap gần nhất. */
 let lastInputs: string[] = []
@@ -27,8 +34,23 @@ const ACCOUNTS = (a3: { h5: number; d7: number }, a2 = { h5: 34, d7: 11 }) =>
     ],
   })
 
+/**
+ * Repo git giả (gốc C:/r). `stdout` = git status sau khi worker chạy, `before` = trước khi chạy (mặc định sạch); `edited` = file đã bẩn mà worker đổi nội dung;
+ * `committed` = file nằm trong commit worker tạo.
+ */
+type FakeGit = { stdout: string; exitCode: number; before?: string; edited?: string[]; committed?: string[]; calls?: { argv: string[]; stdin: string }[]; slow?: () => Promise<unknown> }
+function gitAnswer(git: FakeGit, argv: readonly string[], stdin: string, isAfter: boolean): string {
+  git.calls?.push({ argv: [...argv], stdin })
+  const has = (x: string) => argv.includes(x)
+  if (has('--show-toplevel')) return 'C:/r\n'
+  if (has('--verify')) return isAfter && git.committed ? 'h2\n' : 'h1\n'
+  if (has('hash-object')) return stdin.trim().split('\n').map(f => (isAfter && git.edited?.some(x => f.endsWith(`/${x}`)) ? `new-${f}` : `old-${f}`)).join('\n') + '\n'
+  if (has('diff')) return (git.committed ?? []).map(f => `M\0${f}\0`).join('')
+  return has('-z') ? (isAfter ? git.stdout : (git.before ?? '')).replace(/\n/g, '\0') : git.stdout
+}
+
 /** Giả lập cswap: `list --json` trả danh sách; `spawn` ghi lại argv và phát các dòng cho trước. */
-function fakeCswap(on: On, list: string, lines: string[] | 'hang', git: { stdout: string; exitCode: number } = { stdout: ' M src/a.ts\n', exitCode: 0 }) {
+function fakeCswap(on: On, list: string, lines: string[] | 'hang', git: FakeGit = { stdout: ' M src/a.ts\n', exitCode: 0 }, hangAfter: string[] = []) {
   const spawned: string[][] = []
   const spawnedEnv: Record<string, string>[] = []
   lastEnv = spawnedEnv
@@ -38,7 +60,9 @@ function fakeCswap(on: On, list: string, lines: string[] | 'hang', git: { stdout
   on('ui.status', () => ({ value: undefined }))
   on('process.run', async (_$, e) => {
     if (e.argv[0] === 'cswap') return { value: { exitCode: 0, stdout: list, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    return { value: { exitCode: git.exitCode, stdout: git.stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    await git.slow?.()
+    const stdin = String((e as { init?: { stdin?: unknown }; stdin?: unknown }).init?.stdin ?? (e as { stdin?: unknown }).stdin ?? '')
+    return { value: { exitCode: git.exitCode, stdout: gitAnswer(git, e.argv, stdin, spawned.length > 0), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('process.spawn', async function* (_$, e) {
     spawned.push([...e.argv])
@@ -46,6 +70,7 @@ function fakeCswap(on: On, list: string, lines: string[] | 'hang', git: { stdout
     spawnedInput.push(String((e as { input?: unknown }).input ?? ''))
     if (lines === 'hang') {
       yield { stream: 'stdout' as const, text: '{"type":"system","subtype":"init","session_id":"s-hang"}\n' }
+      for (const l of hangAfter) yield { stream: 'stdout' as const, text: l + '\n' }
       await new Promise(() => undefined) // treo, không bao giờ ra thêm
     } else {
       for (const l of lines) yield { stream: 'stdout' as const, text: l + '\n' }
@@ -99,12 +124,12 @@ test('quy tắc: phiên chính nhận điều phối, subagent nhận tự đán
 
 test('có sửa file thì chặn kết thúc; reviewer chạy xong thì cho kết thúc', async ($, on) => {
   mock.env(on, {})
-  on('tool.call', () => ({ result: {} as never }))
+  on('tool.call', () => ({ result: { status: 'completed', agentId: 'ag' } as never }))
   on('classic.Stop', () => ({}))
   on('ui.status', () => ({ value: undefined }))
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
 
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call(CODE_EDIT)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
   // Đã chặn một lần thì không chặn lặp.
   expect((await $.classic.Stop({ stop_hook_active: true })).block).toBeUndefined()
@@ -240,14 +265,14 @@ test('hết lượt mà còn code chưa review thì tự gửi lượt nhắc, t
   mock.env(on, {})
   const sent: string[] = []
   on('prompt.submit', (_$, e) => (sent.push(e.text), { text: e.text } as never))
-  on('tool.call', () => ({ result: {} as never }))
+  on('tool.call', () => ({ result: { status: 'completed', agentId: 'ag' } as never }))
   on('turn.complete', () => ({ text: '' }))
   on('ui.status', () => ({ value: undefined }))
   const done = () => $.turn.complete({ reason: 'answer', answer: 'xong', durationMs: 1, isAborted: false, turnId: 't' } as never)
 
   await done()
   expect(sent.length).toBe(0)
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call(CODE_EDIT)
   await done()
   await done()
   await done()
@@ -1570,13 +1595,13 @@ test('ẩn mail: dòng email của thẻ CLI thành TK{n}, tiêu đề vẫn kh�
 
 const OKLINE = (r: string) => `{"type":"result","result":"${r}","session_id":"s"}`
 
-test('giao_viec loai=review: luôn chỉ đọc (kể cả cho_sua=true), brief có lời dặn review, muc mặc định = mức lần sửa gần nhất, thẻ ghi "CLI review"', async ($, on) => {
+test('giao_viec loai=review: luôn chỉ đọc (kể cả cho_sua=true), brief có lời dặn review, muc mặc định theo rủi ro, thẻ ghi "CLI review"', async ($, on) => {
   treeBase(on, false)
-  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')], { stdout: ' M db/migrations/001_init.sql\n', exitCode: 0 })
   await $.tool.call({ tool: TOOL, viec: 'Sửa API', muc: 'kho', cho_sua: true, tool_use_id: 'tu-w' } as never)
   const t = textOf(await $.tool.call({ tool: TOOL, loai: 'review', viec: 'Vừa sửa API om-order', cho_sua: true, tool_use_id: 'tu-r' } as never))
   const argv = spawned[1] ?? []
-  expect(argv.slice(5, 7)).toEqual(['--model', 'opus']) // theo mức 'kho' của lần sửa trước
+  expect(argv.slice(5, 7)).toEqual(['--model', 'opus']) // chạm migration: rủi ro cao → kho
   expect(argv).not.toContain('acceptEdits')
   expect(argv).toContain('--disallowedTools') // review chỉ đọc: tắt Edit/Write
   expect(spawned[0]).not.toContain('--disallowedTools') // lần 'lam' cho_sua vẫn sửa được
@@ -1622,7 +1647,7 @@ test('review thành công xoá "chưa review" (cho kết thúc, không nhắc); 
   treeBase(on, false)
   on('classic.Stop', () => ({}))
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call(CODE_EDIT)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain("loai='review'")
   await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
@@ -1721,7 +1746,7 @@ test('review không giao được (mọi tài khoản quá ngưỡng): vẫn ch�
   treeBase(on, false)
   on('classic.Stop', () => ({}))
   fakeCswap(on, ACCOUNTS({ h5: 100, d7: 20 }, { h5: 100, d7: 30 }), [])
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call(CODE_EDIT)
   const t = textOf(await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never))
   expect(t).toContain('Không giao được')
   expect(t).toContain('AskUserQuestion')
@@ -1736,7 +1761,7 @@ test('tool.call giao_viec loai=review thành công (qua tool.run): xoá chưa re
   on('tool.call', () => ({ result: {} as never }))
   on('classic.Stop', () => ({}))
   fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call(CODE_EDIT)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
   await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
@@ -1748,7 +1773,7 @@ test('tool.call giao_viec loai=review không giao được (mọi tài khoản q
   on('tool.call', () => ({ result: {} as never }))
   on('classic.Stop', () => ({}))
   const spawned = fakeCswap(on, ACCOUNTS({ h5: 100, d7: 20 }, { h5: 100, d7: 30 }), [])
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call(CODE_EDIT)
   await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
   expect(spawned.length).toBe(0)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
@@ -2671,7 +2696,7 @@ test('AFK 3.2 + 3.5: tự tiếp sau mỗi lượt; lần đầu kèm AFK_RULES;
   expect(sent[0]).toContain('Người dùng đang VẮNG MẶT') // bật giữa chừng: lời nhắc tự tiếp đầu tiên mang AFK_RULES
   expect(sent[0]).toContain('commit / push / merge / deploy')
   await readTool($)
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never) // code bị sửa (subagent)
+  await $.tool.call(CODE_EDIT) // code bị sửa (subagent)
   await endTurn($)
   expect(sent.length).toBe(2) // một lời nhắc duy nhất, không gửi thêm nhắc review riêng
   expect(sent[1]).toContain('Tiếp tục phần còn lại')
@@ -3024,7 +3049,7 @@ test('mục 4: ba lượt tự tiếp liền giao việc không thành công th�
 
 test('mục 5: AFK bật thì classic.Stop cho qua dù còn code chưa review', async ($, on) => {
   afkBase(on)
-  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call(CODE_EDIT)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
   await cmd($, 'afk on')
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
@@ -3243,4 +3268,457 @@ test('mục B3: -ErrorAction / -ea / -ErrorVariable / -OutVariable / -WarningAct
   ]
   for (const c of allowed) expect(await psBlocked($, c)).toEqual([c, false])
   for (const c of blocked) expect(await psBlocked($, c)).toEqual([c, true])
+})
+
+// ---- 0.10.0: review theo mức rủi ro ----
+
+test('rủi ro: đường dẫn nhạy cảm khớp theo từ, không khớp nhầm', async () => {
+  for (const p of [
+    'db/migrations/001.up.sql', 'seed.sql', 'internal/auth/verifier.go', 'src/useAuthToken.ts', 'src/OAuth2Client.ts', 'authorization.go', 'src/lib/permissions.ts', 'user_role.go', 'src/token.ts',
+    'keycloak_client.go', 'pkg/crypto/aes.go', 'src/secrets.ts', 'src/upload/index.ts', 'order-import-dialog.tsx', 'payment.go', '.gitlab-ci.yml', '.github/workflows/ci.yml', 'Dockerfile', 'Dockerfile.prod',
+    'src/login.tsx', 'src/pages/sign-in.tsx', 'src/session.go', 'internal/middleware/cors.go', 'iam/x.go', 'policy.go', 'src/accessControl.ts', 'access-control/x.go', 'billing/x.go', 'checkout.ts', 'encryptField.ts', 'decrypt.go',
+    'bitbucket-pipelines.yml', 'infra/terraform/readme.go', 'infra/main.tf', 'internal/db/order_schema.go', 'src/config.prod.ts', 'src/apiKey.ts', 'api_key.go', 'prisma/x.ts', 'db/schema.prisma', 'schema.rb', 'alembic/env.py', 'Jenkinsfile', '.circleci/config.yml', 'azure-pipelines.yml', '.gitlab/ci/build.yml', '.github/actions/x/action.yml',
+    'src/environments/environment.prod.ts', 'deploy/helm/values.yaml', 'k8s/app.yaml', 'internal/rolebinding/x.go', 'userrole.go', 'internal/tokenexchange/x.go', 'keycloakadmin.go', 'userpermission.go', 'src/theme/refreshToken.ts', 'designAccessToken.ts',
+    'docker-compose.dev.yml', '.env.example', 'config.production.json', 'internal/ai/server.go', 'src/mcpServer.ts', 'C:\\repo\\internal\\Security\\x.go',
+  ]) expect([p, isHighRiskPath(p)]).toEqual([p, true])
+  for (const p of [
+    'src/author.ts', 'src/authors/list.tsx', 'src/important.ts', 'src/tokens.css', 'src/theme/tokens.ts', 'src/design-tokens.ts', 'src/tokenizer.ts', 'src/a.ts', 'src/scroll.ts', 'internal/order/ai.go', 'src/device.json', 'tsconfig.dev.json', 'src/importMap.ts', 'src/form.schema.ts', 'src/config.ts', 'src/controller.go', 'petroleum.ts', 'src/charts/bar.tsx', 'src/theme/color-tokens.ts',
+  ]) expect([p, isHighRiskPath(p)]).toEqual([p, false])
+  // Tên thư mục làm việc không tính; chỉ xét phần bên trong.
+  expect(isHighRiskPath('C:/work/auth-service/src/a.ts', 'c:\\work\\auth-service')).toBe(false)
+  expect(isHighRiskPath('C:/work/auth-service/src/role.ts', 'c:\\work\\auth-service')).toBe(true)
+})
+
+test('rủi ro: đếm dòng đổi thật; replace_all, Write, tạo file là không xác định', async () => {
+  expect(changedLineCount('a\nb\nc', 'a\nX\nc')).toBe(1)
+  expect(changedLineCount('a\nb\nc\nd\ne', 'A\nb\nc\nd\nE')).toBe(2) // hai chỗ cách nhau, giữa không đổi
+  expect(changedLineCount('a\nc', 'a\nb\nc')).toBe(1)
+  expect(changedLineCount('a\r\nb', 'a\nb\nc')).toBe(1)
+  expect(changedLineCount(LINES(12), '')).toBe(12)
+  expect(changedLineCount(LINES(600, 'x'), LINES(600, 'y'))).toBe(600)
+  const edit = { file_path: 'a.ts', old_string: 'x', new_string: 'y' }
+  expect(changeOf('Edit', edit)).toEqual({ path: 'a.ts', lines: 1 })
+  expect(changeOf('Edit', { ...edit, replace_all: true }).lines).toBeUndefined()
+  expect(changeOf('Edit', { ...edit, old_string: '' }).lines).toBeUndefined()
+  expect(changeOf('Write', { file_path: 'a.ts', content: 'x' }).lines).toBeUndefined()
+  expect(changeOf('NotebookEdit', { notebook_path: 'a.ipynb', new_source: 'x' })).toEqual({ path: 'a.ipynb' })
+})
+
+test('rủi ro: cộng dồn dòng và file, mức chỉ tăng; tài liệu không tính; 0 dòng = luôn thường', async () => {
+  const add = (list: { path: string; lines?: number }[], max = 10) => addRisk(RISK_NONE, list, max).level
+  expect(add([{ path: 'a.ts', lines: 10 }])).toBe('nhe')
+  expect(add([{ path: 'a.ts', lines: 6 }, { path: 'a.ts', lines: 5 }])).toBe('thuong')
+  expect(add([{ path: 'a.ts', lines: 1 }, { path: 'b.ts', lines: 1 }])).toBe('nhe')
+  expect(add([{ path: 'a.ts', lines: 1 }, { path: 'b.ts', lines: 1 }, { path: 'c.ts', lines: 1 }])).toBe('thuong')
+  expect(add([{ path: 'a.ts' }])).toBe('thuong')
+  expect(add([{ path: '' }])).toBe('thuong')
+  expect(add([{ path: 'src/role.ts', lines: 1 }, { path: 'a.ts', lines: 1 }])).toBe('cao')
+  expect(add([{ path: 'docs/a.md' }])).toBe('')
+  expect(add([{ path: 'a.ts', lines: 1 }], 0)).toBe('thuong')
+})
+
+const G = (...paths: string[]) => ({ root: 'C:/r', changes: paths.map(p => (p.startsWith('-') ? { path: p.slice(1), isDeleted: true } : { path: p, isDeleted: false })) })
+
+test('rủi ro worker: ghép lời gọi sửa với file đổi theo git', async () => {
+  const edits = [{ path: 'C:\\R\\src\\a.ts', lines: 1 }]
+  expect(workerChanges(edits, [], G('src/a.ts'))).toEqual(edits) // gạch ngược, hoa thường: vẫn khớp
+  expect(workerChanges(edits, [], G('src/a.ts', 'db/x.sql'))).toEqual([...edits, { path: 'db/x.sql' }])
+  expect(workerChanges(edits, [], G('-src/a.ts'))).toEqual([...edits, { path: 'src/a.ts' }]) // sửa rồi xoá
+  expect(workerChanges(edits, [], G())).toEqual([{ path: 'C:\\R\\src\\a.ts' }]) // cwd chứa nhiều repo: git không thấy → không tin số dòng
+  expect(workerChanges([{ path: 'C:/r/sub/README.md' }], [], G())).toEqual([{ path: '' }]) // tài liệu mà git không thấy cũng vậy
+  const temps = { temps: ['C:/T'] }
+  expect(workerChanges([...edits, { path: 'C:/t/x.md' }, { path: 'C:/t/x.ts', lines: 1 }], [], G('src/a.ts'), temps)).toEqual(edits) // file tạm: bỏ qua
+  expect(workerChanges(edits, [], undefined)).toEqual([...edits, { path: '' }]) // không chụp được
+  expect(workerChanges([], [], G('src/a.ts'))).toEqual([{ path: 'src/a.ts' }])
+  expect(workerChanges([], [], G())).toEqual([{ path: '' }])
+  // Cùng tên khác thư mục không được khớp nhầm.
+  const pkg = [{ path: 'C:/r/web/package.json', lines: 1 }]
+  expect(workerChanges(pkg, [], G('package.json'))).toEqual([{ path: 'C:/r/web/package.json' }, { path: 'package.json' }])
+  expect(workerChanges([{ path: 'C:/r/package.json', lines: 1 }], [], G('web/package.json')).length).toBe(2)
+  expect(workerChanges([{ path: 'web/package.json', lines: 1 }], [], G('web/package.json'), { cwd: 'C:/r' }).length).toBe(1)
+  // Repo con chưa theo dõi hiện dạng "dir/": so tiền tố.
+  expect(workerChanges([{ path: 'C:/r/sub/x.ts', lines: 1 }], [], G('sub/')).length).toBe(1)
+  expect(workerChanges([{ path: 'C:/r/sub2/x.ts', lines: 1 }], [], G('sub/')).length).toBe(2)
+  // Vừa Edit nhỏ vừa bị lệnh ghi thêm: không tin số dòng.
+  expect(addRisk(RISK_NONE, workerChanges(edits, [{ path: 'src/a.ts' }], G('src/a.ts')), 10).level).toBe('thuong')
+  // Chỉ sửa tài liệu thì không có gì; kèm script sửa file code thì có.
+  const doc = [{ path: 'C:/r/README.md' }]
+  const code = (l: { path: string }[]) => addRisk(RISK_NONE, l, 10).level
+  expect(code(workerChanges(doc, [], G('README.md')))).toBe('')
+  expect(code(workerChanges(doc, [], G('README.md', 'src/a.ts')))).toBe('thuong')
+})
+
+test('git status -z: tên có dấu cách / tiếng Việt, đổi tên, xoá, xung đột', async () => {
+  expect(parseStatus(' M thư mục/á b.ts\0R  mới.ts\0cũ.ts\0 D xoá.ts\0UD x.ts\0?? a -> b.ts\0')).toEqual([
+    { path: 'thư mục/á b.ts', isDeleted: false },
+    { path: 'mới.ts', isDeleted: false },
+    { path: 'cũ.ts', isDeleted: true },
+    { path: 'xoá.ts', isDeleted: true },
+    { path: 'x.ts', isDeleted: false },
+    { path: 'a -> b.ts', isDeleted: false },
+  ])
+  expect(parseStatus('')).toEqual([])
+})
+
+test('sổ rủi ro: review xong chỉ xoá phần ghi trước lúc nó bắt đầu', async () => {
+  const add = (log: typeof RISK_LOG, path: string, lines?: number) => logChanges(log, [{ path, ...(lines ? { lines } : {}) }], 10)
+  const level = (log: typeof RISK_LOG) => totalRisk(log, 10).level
+  const a = markReview(add(add(RISK_LOG, 'a.ts', 6), 'a.ts', 6))
+  expect(level(a)).toBe('thuong')
+  expect(level(clearReviewed(a, a.mark))).toBe('')
+  const b = add(a, 'src/role.ts', 1)
+  expect(level(clearReviewed(b, a.mark))).toBe('cao')
+  expect(totalRisk(clearReviewed(add(a, 'a.ts', 2), a.mark), 10)).toEqual({ level: 'nhe', lines: 2, files: ['a.ts'], reason: '2 dòng, 1 file' })
+  // Hai review chồng nhau: mỗi cái chỉ xoá tới mốc của mình.
+  const c = add(markReview(b), 'c.ts')
+  expect(level(clearReviewed(c, a.mark))).toBe('cao')
+  expect(level(clearReviewed(c, 3))).toBe('thuong')
+  // Hai phần nhẹ cộng lại quá ngưỡng thì là thường.
+  expect(level(add(markReview(add(RISK_LOG, 'a.ts', 6)), 'a.ts', 6))).toBe('thuong')
+})
+
+test('subagent sửa nhẹ thì không chặn, không nhắc; cộng dồn quá 10 dòng thì chặn; review xong thì tính lại từ đầu', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  const spawned = fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('Không thấy lỗi')])
+  const stop = async () => (await $.classic.Stop({ stop_hook_active: false })).block
+  const edit = (n: number, file_path = 'a.ts') => $.tool.call({ tool: 'Edit', file_path, old_string: LINES(n, 'cũ'), new_string: LINES(n, 'mới'), agentId: 'a1' } as never)
+  await edit(6)
+  expect(await stop()).toBeUndefined()
+  await edit(6)
+  expect(await stop()).toContain('chưa review')
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  expect(spawned[0]?.slice(5, 7)).toEqual(['--model', 'sonnet'])
+  expect(await stop()).toBeUndefined()
+  await edit(6)
+  expect(await stop()).toBeUndefined()
+  await edit(1, 'src/permission.ts')
+  expect(await stop()).toContain('chưa review')
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  expect(spawned[1]?.slice(5, 7)).toEqual(['--model', 'opus'])
+})
+
+test('reviewNheMaxDong = 0: sửa một dòng cũng phải review', { options: { reviewNheMaxDong: 0 } }, async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
+})
+
+/** Các dòng stream-json của worker: từng lời gọi tool kèm tool_result. */
+const toolLines = (calls: { name: string; input: Record<string, unknown>; isError?: boolean }[]) => [
+  ...calls.flatMap((c, i) => [
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: `t${i}`, name: c.name, input: c.input }] } }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: `t${i}`, is_error: !!c.isError }] } }),
+  ]),
+  OKLINE('xong'),
+]
+const SMALL = { name: 'Edit', input: { file_path: 'C:/r/src/a.ts', old_string: 'x', new_string: 'y' } }
+const DOC = { name: 'Edit', input: { ...SMALL.input, file_path: 'C:/r/README.md' } }
+const SED = { name: 'Bash', input: { command: "sed -i 's/a/b/' src/c.ts && npm test" } }
+const A = ' M src/a.ts\n'
+type Call = { name: string; input: Record<string, unknown>; isError?: boolean }
+const RISK_CASES: [string, Call[], Omit<FakeGit, 'exitCode'>, string, boolean, Record<string, unknown>?][] = [
+  ['Edit nhỏ', [SMALL], { stdout: A }, 'Rủi ro: nhẹ (1 dòng, 1 file) → không cần review, chạy build + test', false],
+  ['Edit nhỏ, git không thấy (cwd chứa nhiều repo)', [SMALL], { stdout: '' }, 'Rủi ro: thường (không rõ số dòng đổi ở C:/r/src/a.ts)', true],
+  ['Edit tài liệu, git không thấy', [DOC], { stdout: '' }, 'Rủi ro: thường', true],
+  ['Edit nhỏ, file khác bẩn sẵn mà không đổi', [SMALL], { stdout: `${A} M db/x.sql\n`, before: ' M db/x.sql\n' }, 'Rủi ro: nhẹ', false],
+  ['Edit lỗi không tính', [SMALL, { name: 'Write', input: { file_path: 'C:/r/src/b.ts', content: 'x' }, isError: true }], { stdout: A }, 'Rủi ro: nhẹ', false],
+  ['Write', [{ name: 'Write', input: { file_path: 'C:/r/src/b.ts', content: 'x' } }], { stdout: '?? src/b.ts\n' }, 'Rủi ro: thường', true],
+  ['chạm auth', [{ name: 'Edit', input: { ...SMALL.input, file_path: 'C:/r/internal/auth/a.go' } }], { stdout: '' }, 'Rủi ro: cao (C:/r/internal/auth/a.go) → cần review mức kho', true],
+  ['chỉ có git status', [], { stdout: A }, 'cần review mức thuong', true],
+  ['chỉ tài liệu', [], { stdout: ' M docs/a.md\n' }, 'Rủi ro: nhẹ (không đổi file code) → không cần review.', false],
+  ['làm tiếp việc dở: không xác định được', [SMALL], { stdout: A }, 'Rủi ro: thường', true, { tiep_phien: 's-old' }],
+  ['mục 1: script sửa file đã bẩn từ trước', [SMALL], { stdout: `${A} M src/old.go\n`, before: ' M src/old.go\n', edited: ['src/old.go'] }, 'Rủi ro: thường (không rõ số dòng đổi ở src/old.go)', true],
+  ['mục 1: chỉ Edit README, script sửa file code đã bẩn', [DOC], { stdout: ' M README.md\n M src/old.go\n', before: ' M src/old.go\n', edited: ['src/old.go'] }, 'Rủi ro: thường', true],
+  ['mục 1: script sửa file nhạy cảm đã bẩn', [DOC], { stdout: ' M db/x.sql\n', before: ' M db/x.sql\n', edited: ['db/x.sql'] }, 'Rủi ro: cao (db/x.sql)', true],
+  ['mục 1: file bẩn biến khỏi status', [DOC], { stdout: ' M README.md\n', before: ' M src/old.go\n' }, 'Rủi ro: thường', true],
+  ['mục 1: worker tự commit', [DOC], { stdout: '', committed: ['README.md', 'internal/auth/a.go'] }, 'Rủi ro: cao (internal/auth/a.go)', true],
+  ['mục 1: worker tự commit đúng file Edit nhỏ', [SMALL], { stdout: '', committed: ['src/a.ts'] }, 'Rủi ro: nhẹ', false],
+  ['mục 1: quá nhiều file bẩn thì không xác định', [SMALL], { stdout: Array.from({ length: 401 }, (_, i) => `?? f${i}.ts\n`).join('') }, 'Rủi ro: thường', true],
+  ['mục 2: lệnh sed báo lỗi vẫn tính đích ghi', [SMALL, { ...SED, isError: true }], { stdout: A }, 'Rủi ro: thường (không rõ số dòng đổi ở src/c.ts)', true],
+  ['mục 3: Edit web/package.json, lệnh đổi package.json ở gốc', [{ name: 'Edit', input: { ...SMALL.input, file_path: 'C:/r/web/package.json' } }], { stdout: ' M package.json\n M web/package.json\n' }, 'Rủi ro: thường', true],
+  ['mục 6: file trong thư mục mới', [], { stdout: '?? db/migrations/001.sql\n' }, 'Rủi ro: cao (db/migrations/001.sql)', true],
+]
+for (const [name, calls, git, line, isDirty, extra] of RISK_CASES) {
+  test(`rủi ro giao_viec cho_sua: ${name}`, async ($, on) => {
+    treeBase(on, false)
+    on('classic.Stop', () => ({}))
+    fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), toolLines(calls), { ...git, exitCode: 0 })
+    const t = textOf(await $.tool.call({ tool: TOOL, viec: 'sửa', cho_sua: true, ...extra } as never))
+    expect(t).toContain(line)
+    expect(!!(await $.classic.Stop({ stop_hook_active: false })).block).toBe(isDirty)
+  })
+}
+
+test('mục 1 + 6: git nhận đường dẫn qua stdin, không gộp thư mục mới, không đổi tên có dấu', async ($, on) => {
+  treeBase(on, false)
+  const calls: { argv: string[]; stdin: string }[] = []
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('xong')], { stdout: ' M thư mục/á b.ts\n', exitCode: 0, calls })
+  await $.tool.call({ tool: TOOL, viec: 'sửa', cho_sua: true } as never)
+  expect(calls.filter(c => c.argv.includes('status')).every(c => c.argv.includes('--untracked-files=all') && c.argv.includes('core.quotepath=false'))).toBe(true)
+  const hash = calls.find(c => c.argv.includes('hash-object'))
+  expect(hash?.stdin).toBe('C:/r/thư mục/á b.ts\n')
+  expect(hash?.argv.join(' ')).not.toContain('á b.ts')
+})
+
+test('mục 1: không đọc được git thì luôn từ mức thường dù Edit nhỏ', async ($, on) => {
+  treeBase(on, false)
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), toolLines([SMALL]), { stdout: '', exitCode: 128 })
+  expect(textOf(await $.tool.call({ tool: TOOL, viec: 'sửa', cho_sua: true } as never))).toContain('Rủi ro: thường')
+})
+
+test('mục 2 + 7: worker treo giữa lời gọi Edit nhỏ: từ mức thường, không bảo báo xong', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on)
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), 'hang', { stdout: '', exitCode: 0 }, [JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't0', name: 'Edit', input: SMALL.input }] } })])
+  const run = $.tool.call({ tool: TOOL, viec: 'x', cho_sua: true } as never)
+  await clock.advance(6 * 60_000)
+  const t = textOf(await run)
+  expect(t).toContain('treo')
+  expect(t).toContain('Rủi ro: thường (không rõ số dòng đổi ở C:/r/src/a.ts)')
+  expect(t).not.toContain('báo xong')
+})
+
+test('mục 7: việc dở mà chỉ đổi tài liệu cũng không nói "không cần review … báo xong"', async () => {
+  expect(riskLine(RISK_NONE, false)).toContain('CHƯA XONG')
+  expect(riskLine({ level: 'nhe', lines: 1, files: ['a.ts'], reason: '1 dòng, 1 file' }, false)).not.toContain('không cần review')
+})
+
+test('mục 5: subagent sửa code trong lúc giao_viec review đang chạy thì vẫn chưa review; review lần sau mới hết', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  const gate: { open?: () => void; isHeld: boolean } = { isHeld: true }
+  const models: string[] = []
+  mock.store(on, {})
+  on('ui.status', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: ACCOUNTS({ h5: 10, d7: 10 }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  const started = new Promise<void>(res => {
+    on('process.spawn', async function* (_$, e) {
+      models.push(String(e.argv[6]))
+      res()
+      if (gate.isHeld) await new Promise<void>(r => (gate.open = r))
+      yield { stream: 'stdout' as const, text: OKLINE('Không thấy lỗi') + '\n' }
+      return { value: { code: 0, signal: null } }
+    })
+  })
+  const stop = async () => (await $.classic.Stop({ stop_hook_active: false })).block
+  await $.tool.call(CODE_EDIT)
+  const review = $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  await started
+  await $.tool.call({ tool: 'Edit', file_path: 'src/role.ts', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  gate.isHeld = false
+  gate.open?.()
+  await review
+  expect(await stop()).toContain('chưa review')
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  expect(models).toEqual(['sonnet', 'opus']) // phần sửa sau vẫn giữ mức cao
+  expect(await stop()).toBeUndefined()
+})
+
+test('mục 5: subagent reviewer: sửa trong lúc review thì vẫn chưa review; chạy nền thì chờ nó xong mới tính', async ($, on) => {
+  mock.env(on, {})
+  mock.clock(on)
+  const state = { isEditing: true, result: { status: 'completed', agentId: 'ag-r' } as Record<string, unknown> }
+  on('tool.call', async (_$, e) => {
+    if (e.tool === 'Agent' && state.isEditing) await $.tool.call(CODE_EDIT)
+    return { result: (e.tool === 'Agent' ? state.result : {}) as never }
+  })
+  on('classic.Stop', () => ({}))
+  on('turn.complete', () => ({ text: '' }))
+  on('ui.status', () => ({ value: undefined }))
+  const stop = async () => (await $.classic.Stop({ stop_hook_active: false })).block
+  const review = () => $.tool.call({ tool: 'Agent', subagent_type: 'conductor:reviewer', prompt: 'review', description: 'r' } as never)
+  await $.tool.call(CODE_EDIT)
+  await review()
+  expect(await stop()).toContain('chưa review')
+  state.isEditing = false
+  // Dạng kết quả không nhận ra / chạy từ xa: chưa chắc đã xong thì không xoá.
+  for (const result of [{}, { status: 'remote_launched', taskId: 't' }, { text: 'xong' }]) {
+    state.result = result
+    await review()
+    expect(await stop()).toContain('chưa review')
+  }
+  state.result = { status: 'async_launched', agentId: 'ag-r' }
+  await review()
+  expect(await stop()).toContain('chưa review') // mới bắt đầu
+  await $.turn.complete({ reason: 'answer', answer: 'x', durationMs: 1, isAborted: false, turnId: 't', agentId: 'ag-r' } as never)
+  expect(await stop()).toBeUndefined()
+})
+
+test('việc chỉ đọc không có dòng Rủi ro', async ($, on) => {
+  treeBase(on, false)
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), [OKLINE('ok')])
+  expect(textOf(await $.tool.call({ tool: TOOL, viec: 'xem' } as never))).not.toContain('Rủi ro')
+})
+
+// ---- 0.10.0: mẫu giao việc ----
+
+const MAU = 'Mục tiêu: \nXong khi: \nKhông được đụng: \nCách kiểm tra: '
+/** Ô nhập giả: giữ bản nháp, ghi lại các lần điền; `isRefused` = giao diện không có ô nhập. */
+function promptBox(on: On, draft: string, isRefused = false) {
+  const box = { text: draft, cursor: 0, modes: [] as string[] }
+  on('prompt.read', () => ({ value: { text: box.text, cursor: box.text.length } }))
+  on('prompt.fill', (_$, e) => {
+    if (isRefused) return { isFilled: false, refusal: 'no_composer' as const }
+    box.modes.push(e.mode)
+    box.text = e.mode === 'append' ? box.text + e.text : e.text
+    box.cursor = e.cursor ?? -1
+    return { isFilled: true }
+  })
+  return box
+}
+
+test('/conductor mau: điền mẫu vào ô nhập, không gửi, giữ chữ đang gõ; đã có mẫu thì thôi', async ($, on) => {
+  const { sent } = afkBase(on)
+  const box = promptBox(on, 'đang gõ dở')
+  expect(await cmd($, 'mau')).toContain('Đã điền mẫu')
+  expect(box.text).toBe(`đang gõ dở\n${MAU}`)
+  expect(box.text.slice(0, box.cursor)).toBe('đang gõ dở\nMục tiêu: ')
+  expect(await cmd($, 'mau')).toContain('đã có mẫu')
+  expect(box.modes).toEqual(['append'])
+  expect(sent.length).toBe(0)
+})
+
+test('/conductor mau: không có ô nhập thì trả mẫu dạng văn bản', async ($, on) => {
+  afkBase(on)
+  promptBox(on, '', true)
+  expect(await cmd($, 'mau')).toContain(MAU)
+})
+
+test('nút Mẫu việc: điền ô nhập; không điền được thì chép clipboard; cả hai không được thì toast chỉ lệnh', async ($, on) => {
+  const { clock, toasts } = afkBase(on)
+  const state = { isRefused: false, isCopied: true, copied: '', text: '' }
+  on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))
+  on('prompt.fill', (_$, e) => (state.isRefused ? { isFilled: false } : ((state.text = e.text), { isFilled: true })))
+  on('ui.copy', (_$, e) => ({ value: state.isCopied ? ((state.copied = e.text), { isCopied: true as const }) : { isCopied: false as const, reason: 'no-clipboard' as const } }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const press = async () => {
+    await ui.press({ key: 'brief-template' })
+    await clock.settle()
+  }
+  await press()
+  expect(state.text).toBe(MAU)
+  expect(state.copied).toBe('')
+  state.isRefused = true
+  await press()
+  expect(state.copied).toBe(MAU)
+  expect(toasts.some(t => t.includes('clipboard'))).toBe(true)
+  state.isCopied = false
+  await press()
+  expect(toasts.some(t => t.includes('/conductor mau'))).toBe(true)
+  await ui.unmount()
+})
+
+test('quy tắc điều phối: có 4 mục của brief và review theo rủi ro', async ($, on) => {
+  mock.env(on, {})
+  on('prompt.compose', () => ({ sections: [] }))
+  on('ui.status', () => ({ value: undefined }))
+  const r = await $.prompt.compose({ tools: ['Agent'], model: 'm', promptModel: 'm', outputStyle: null, surfaces: [], traits: [] } as never)
+  const text = r.sections.map(x => x.text).join('\n')
+  expect(text).toContain('Mục tiêu / Xong khi / Không được đụng / Cách kiểm tra')
+  expect(text).toContain('cao → kho, thường → thuong')
+})
+
+// ---- 0.10.0: AFK chủ động làm hết ----
+
+test('AFK: afk_xong khi todos còn dở bị từ chối lần đầu, lần hai cho qua; lần AFK sau tính lại', async ($, on) => {
+  const { sent } = afkBase(on)
+  const done = async () => textOf((await $.tool.call({ tool: TOOL_AFK, tom_tat: 'x' } as never)) as never)
+  await cmd($, 'afk on')
+  await $.tool.call({ tool: 'TodoWrite', todos: [TODO('Việc A', 'completed'), TODO('Việc B', 'in_progress'), TODO('Việc C', 'pending')] } as never)
+  const first = await done()
+  expect(first).toContain('Chưa tắt AFK')
+  expect(first).toContain('- Việc B\n- Việc C')
+  expect(first).not.toContain('Việc A')
+  await endTurn($)
+  expect(sent.length).toBe(1) // AFK còn bật: vẫn tự tiếp
+  expect(sent[0]).toContain('Câu hỏi không được làm dừng việc')
+  expect(sent[0]).toContain('phải rà TodoWrite')
+  const second = await done()
+  expect(second).toContain('Đã tắt AFK')
+  expect(second).toContain('giả định đã tự chọn')
+  await cmd($, 'afk on')
+  expect(await done()).toContain('Chưa tắt AFK')
+})
+
+/** Worker review trả lần lượt: 'xong' hoặc 'treo' (im lặng tới khi bị ngắt); cùng một session. */
+function reviewRuns(on: On, runs: ('xong' | 'treo')[]) {
+  mock.store(on, takeStore())
+  on('ui.status', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: ACCOUNTS({ h5: 10, d7: 10 }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.spawn', async function* () {
+    yield { stream: 'stdout' as const, text: '{"type":"system","subtype":"init","session_id":"s"}\n' }
+    if (runs.shift() === 'treo') await new Promise(() => undefined)
+    yield { stream: 'stdout' as const, text: OKLINE('Không thấy lỗi') + '\n' }
+    return { value: { code: 0, signal: null } }
+  })
+}
+const LOST = 'Không tính là đã review'
+
+test('N1: làm tiếp một review đã xong thì lấy mốc mới, xoá được cờ của phần sửa sau đó', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  reviewRuns(on, ['xong', 'xong'])
+  const stop = async () => (await $.classic.Stop({ stop_hook_active: false })).block
+  await $.tool.call(CODE_EDIT)
+  await $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  await $.tool.call(CODE_EDIT)
+  expect(await stop()).toContain('chưa review')
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'kiểm lại phần vừa sửa', tiep_phien: 's' } as never))
+  expect(t).not.toContain(LOST)
+  expect(await stop()).toBeUndefined()
+})
+
+test('N1: làm tiếp review bị ngắt thì giữ mốc cũ: phần sửa sau lúc bắt đầu vẫn chưa review', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on)
+  on('tool.call', () => ({ result: {} as never }))
+  on('classic.Stop', () => ({}))
+  reviewRuns(on, ['treo', 'xong'])
+  const stop = async () => (await $.classic.Stop({ stop_hook_active: false })).block
+  await $.tool.call(CODE_EDIT)
+  const run = $.tool.call({ tool: TOOL, loai: 'review', viec: 'kiểm' } as never)
+  await clock.advance(6 * 60_000)
+  expect(textOf(await run)).toContain('treo')
+  await $.tool.call({ tool: 'Edit', file_path: 'b.ts', old_string: LINES(12, 'cũ'), new_string: LINES(12, 'mới'), agentId: 'a1' } as never)
+  const t = textOf(await $.tool.call({ tool: TOOL, viec: 'tiếp', tiep_phien: 's' } as never))
+  expect(t).not.toContain(LOST)
+  expect(await stop()).toContain('chưa review')
+})
+
+test('N1: mất mốc của review bị ngắt (nạp lại plugin) thì không xoá cờ và kết quả nói rõ', async ($, on) => {
+  treeBase(on, false)
+  on('classic.Stop', () => ({}))
+  reviewRuns(on, ['xong'])
+  await $.tool.call(CODE_EDIT)
+  const t = textOf(await $.tool.call({ tool: TOOL, loai: 'review', viec: 'tiếp', tiep_phien: 's-cu' } as never))
+  expect(t).toContain(LOST)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('chưa review')
+})
+
+test('chụp git có hạn chung: các lệnh chậm cộng lại quá 10 giây thì từ mức thường', async ($, on) => {
+  mock.env(on, {})
+  const clock = mock.clock(on)
+  on('tool.call', () => ({ result: {} as never }))
+  fakeCswap(on, ACCOUNTS({ h5: 10, d7: 10 }), toolLines([SMALL]), { stdout: A, exitCode: 0, slow: () => clock.advance(4_000) })
+  expect(textOf(await $.tool.call({ tool: TOOL, viec: 'sửa', cho_sua: true } as never))).toContain('Rủi ro: thường (không xác định được file đổi)')
+})
+
+test('mục 8: người dùng gửi yêu cầu mới trong cùng lần AFK thì afk_xong lại phải rà TodoWrite; lời nhắc tự tiếp thì không', async ($, on) => {
+  afkBase(on)
+  const done = async () => textOf((await $.tool.call({ tool: TOOL_AFK, tom_tat: 'x' } as never)) as never)
+  const submit = (kind: string) => $.prompt.submit({ text: 'làm thêm', origin: { kind }, wait: false } as never)
+  await cmd($, 'afk on')
+  await $.tool.call({ tool: 'TodoWrite', todos: [TODO('Việc B', 'pending')] } as never)
+  expect(await done()).toContain('Chưa tắt AFK')
+  await submit('composer')
+  expect(await done()).toContain('Chưa tắt AFK')
+  await submit('plugin')
+  expect(await done()).toContain('Đã tắt AFK')
+})
+
+test('isNewer so số chứ không so chữ: 0.10.0 mới hơn 0.9.0', async () => {
+  expect(isNewer('0.10.0', '0.9.0')).toBe(true)
+  expect(isNewer('0.9.0', '0.10.0')).toBe(false)
 })

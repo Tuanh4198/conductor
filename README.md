@@ -12,7 +12,7 @@ Việc có thể giao cho các tài khoản Claude khác (quản lý bằng `csw
 | Chặn sửa code ở phiên chính | Phiên chính gọi Edit/Write/NotebookEdit vào file code trong repo thì bị từ chối (`tool.check` / `tool.call` trả deny) kèm lời nhắc giao bằng `giao_viec`; ghi vào thư mục tạm, memory, file tài liệu được phép (xem mục "Chặn ghi file ở phiên điều phối"). Subagent và worker không bị chặn; `/conductor off` tắt chặn |
 | Tool `giao_viec` | Mặc định cho mọi việc làm thật: chọn model theo mức và tài khoản cswap còn nhiều quota nhất, chạy `cswap run N -- -p …` |
 | Theo dõi worker | Chỉ ngắt khi im lặng quá lâu (treo) hoặc vượt trần; bị ngắt thì trả `session_id` + file đã đổi để làm tiếp (`tiep_phien`) |
-| Nhắc review | Hết lượt mà còn code chưa review (`giao_viec` `loai='review'`, hoặc `conductor:reviewer` khi không giao được) thì tự gửi lượt nhắc (tối đa 2 lần). Chỉ sửa tài liệu (`.md` `.mdx` `.txt` `.rst` `.adoc`, README/CHANGELOG/LICENSE/NOTICE) thì không cần review |
+| Nhắc review | Code sửa ở mức rủi ro **thường / cao** (xem "Review theo mức rủi ro") mà hết lượt chưa review (`giao_viec` `loai='review'`, hoặc `conductor:reviewer` khi không giao được) thì tự gửi lượt nhắc (tối đa 2 lần). Chỉ sửa tài liệu (`.md` `.mdx` `.txt` `.rst` `.adoc`, README/CHANGELOG/LICENSE/NOTICE) thì không cần review |
 | Pane cây điều phối | Cây ngang trái → phải: phiên điều phối → worker CLI / subagent → subagent con; mỗi thẻ có model, tài khoản, trạng thái, thời gian, chi phí ước tính và các bước (thu gọn / mở được) |
 | Mở lại / reload | Cây giữ theo hội thoại, nhật ký việc đã giao trong `$.store`, nút ▶ làm tiếp, tool `viec_da_giao` (xem mục "Mở lại / reload") |
 | Lệnh `/conductor panel \| status \| on \| off \| afk [on\|off] \| clear \| don \| update \| reload` | Mở pane, xem quota, bật/tắt, chế độ AFK, xoá cây, dọn việc xong, cập nhật (tự nạp lại), nạp lại plugin |
@@ -23,7 +23,7 @@ Pane:
 
 ```
 CONDUCTOR  2 chạy · 4 việc · v0.8.0
-▾ Mở hết  ▸ Thu hết  🧹 Dọn  👁 Ẩn mail  ⟳ Cập nhật 0.8.1   (nút nhỏ, tự xuống dòng khi pane hẹp)
+🌙 AFK: tắt  📝 Mẫu việc  ▾ Mở hết  ▸ Thu hết  🧹 Dọn  👁 Ẩn mail  ⟳ Cập nhật 0.8.1   (nút nhỏ, tự xuống dòng khi pane hẹp)
 
 TÀI KHOẢN · cập nhật 2' trước ↻
 a@example.com             đang đăng nhập  ★ ưu tiên   (đậm: đang đăng nhập; bấm nút để đổi mức)
@@ -91,7 +91,7 @@ Từ 0.6.0, review / tra cứu / ý kiến thứ hai cũng chạy bằng worker 
 | `loai` | Dùng cho | Quyền | `muc` mặc định | Subagent thay thế (chỉ khi không giao được) |
 |---|---|---|---|---|
 | `lam` (mặc định) | Sửa code, việc hàng loạt, phân tích dài | Sửa được khi `cho_sua=true` | `thuong` | `conductor:coder` / `conductor:batch` |
-| `review` | Kiểm `git diff` + `git diff --cached` + file mới; trả danh sách theo mức, `file:dòng` hoặc "Không thấy lỗi" | Luôn chỉ đọc (bỏ qua `cho_sua`) | Mức của lần `lam` có `cho_sua=true` gần nhất trong phiên, không có thì `thuong` | `conductor:reviewer` |
+| `review` | Kiểm `git diff` + `git diff --cached` + file mới; trả danh sách theo mức, `file:dòng` hoặc "Không thấy lỗi" | Luôn chỉ đọc (bỏ qua `cho_sua`) | Theo rủi ro cộng dồn: cao → `kho`, còn lại → `thuong` | `conductor:reviewer` |
 | `tra-cuu` | Tìm code, đọc tài liệu, khảo sát repo | Luôn chỉ đọc | `nhe` | `conductor:search` (chỉ cho tra cứu rất nhỏ, 1–2 lệnh grep / đọc) |
 | `y-kien` | Ý kiến thứ hai cho quyết định khó / kiến trúc | Luôn chỉ đọc | `kho` | `conductor:advisor` |
 
@@ -99,6 +99,31 @@ Từ 0.6.0, review / tra cứu / ý kiến thứ hai cũng chạy bằng worker 
 - Brief của `review` / `tra-cuu` / `y-kien` được tự gắn lời dặn chỉ đọc ở đầu; làm tiếp phiên cũ (`tiep_phien`) thì không gắn lại.
 - **Khi không giao được** (mọi tài khoản đã hết 100%, đặt "không dùng", cswap lỗi): điều phối phải **hỏi người dùng bằng AskUserQuestion** với các đáp án "Chờ tới HH:mm" (Khuyên dùng), "Dùng subagent trên tài khoản điều phối", "Đổi tài khoản"; không lặng lẽ chuyển sang subagent. Ngoại lệ: người dùng đã đồng ý dùng subagent trong hội thoại đó.
 - **Worker ngang năng lực điều phối** (0.9.0): mọi worker chạy `--permission-mode auto` (bộ kiểm an toàn và deny rule của người dùng vẫn hiệu lực; không bao giờ dùng `bypassPermissions`), nên build, test, lint, git, python… chạy được như ở phiên điều phối. Việc chỉ đọc (`review`, `tra-cuu`, `y-kien`, `lam` không `cho_sua`) thêm `--disallowedTools Edit,Write,NotebookEdit` và các mẫu `Bash(git stash *)`, `Bash(git checkout *)`, `Bash(git restore *)`, `Bash(git reset *)`, `Bash(git clean *)`; brief của mọi việc chỉ đọc mang cùng một câu dặn: không sửa file kể cả qua Bash / PowerShell, không git stash / checkout / restore / reset / clean / commit, file tạm chỉ đặt trong thư mục tạm. Worker phải thử làm thật; chỉ báo "không làm được" kèm lệnh đã thử và nguyên văn lỗi; lệnh bị từ chối quyền thì báo lại, không lách. Điều phối không tự từ chối thay worker khi chưa giao thử. Cấu hình `workerPermission='acceptEdits'` trở về hành vi cũ.
+
+### Review theo mức rủi ro (0.10.0)
+
+Plugin tự tính rủi ro của code vừa sửa, từ lời gọi Edit / Write / NotebookEdit thành công của subagent và worker CLI, đích ghi của lệnh Bash / PowerShell trong worker (kể cả lệnh báo lỗi), và vân tay nội dung mọi file đang bẩn + HEAD chụp trước / sau khi worker chạy (nên bắt được cả file đã bẩn từ trước bị script sửa, và file worker tự commit). File tài liệu, file tạm, memory không tính.
+
+| Mức | Khi nào | Phải làm gì |
+|---|---|---|
+| Cao | Đường dẫn chạm migration / `.sql`, phân quyền, đăng nhập (auth, login, session, token, keycloak…), middleware, policy, bảo mật, mã hoá, bí mật, upload / import, thanh toán, schema / prisma / alembic, CI, Dockerfile / docker-compose, helm / k8s / terraform, cấu hình môi trường, `internal/ai`, MCP | Bắt review, mặc định mức `kho` |
+| Thường | Còn lại, và mọi trường hợp không xác định được (Write, NotebookEdit, `replace_all`, tạo / xoá file, worker sửa bằng lệnh hay script, worker bị treo / lỗi, làm tiếp việc dở, không chụp được git hoặc quá 400 file bẩn) | Bắt review, mặc định mức `thuong` |
+| Nhẹ | Tổng cộng dồn không quá `reviewNheMaxDong` dòng (mặc định 10), tối đa 2 file | Không bắt review; chạy build / test liên quan rồi báo xong |
+
+- Rủi ro cộng dồn qua nhiều lần sửa, mức chỉ tăng; review thành công thì xoá phần sửa có trước lúc review bắt đầu, phần sửa phát sinh trong lúc review vẫn chờ review. Đặt `reviewNheMaxDong` = 0 để luôn review.
+- Đường dẫn so theo từ trong tên thư mục / file: `author`, `important`, `tokens.css`, `design-tokens.ts` không bị coi là nhạy cảm. Tên thư mục làm việc không tính.
+- Kết quả `giao_viec` có `cho_sua` thêm một dòng, ví dụ `Rủi ro: cao (db/migrations/001.sql) → cần review mức kho.`
+- Phiên mở ở thư mục cha chứa nhiều repo con bị git bỏ qua: git không kiểm chứng được file worker sửa trong repo con, nên **luôn review từ mức thường**, kể cả khi chỉ sửa tài liệu. Muốn dùng được mức nhẹ thì mở phiên ngay trong repo con.
+- Làm tiếp một review bị ngắt sau khi đã nạp lại plugin thì không tính là đã review (kết quả có ghi): mở review mới.
+- Chưa bắt được:
+  - Worker Edit nhỏ một file rồi chạy script (`gofmt`, `prettier`, `python`…) sửa thêm đúng file đó, mà lệnh không lộ đích ghi: vẫn tính theo số dòng của Edit.
+  - Lệnh Bash của subagent (không phải worker CLI) không được tính.
+
+### Mẫu giao việc (0.10.0)
+
+Nút **📝 Mẫu việc** trên pane hoặc lệnh `/conductor mau` điền sẵn bốn dòng `Mục tiêu:`, `Xong khi:`, `Không được đụng:`, `Cách kiểm tra:` vào ô nhập, **không gửi**; chữ đang gõ dở được giữ nguyên, mẫu nối vào sau. Giao diện không cho điền ô nhập thì nút chép mẫu vào clipboard (không được nữa thì toast chỉ cách gõ lệnh), còn lệnh trả mẫu dạng văn bản để chép.
+
+Brief điều phối viết cho worker cũng luôn đủ bốn mục này. Bạn thiếu mục nào thì điều phối tự suy từ yêu cầu và quy ước repo, ghi ra trong brief; chỉ hỏi khi đoán sai sẽ tốn công làm lại.
 
 ### Câu hỏi cho người dùng (0.9.0)
 
@@ -109,8 +134,8 @@ Mọi chỗ cần người dùng quyết định: hỏi bằng tool **AskUserQue
 Bật khi muốn giao một việc dài rồi rời máy: điều phối và worker làm liên tục tới khi xong hoặc hết việc làm được, rồi thảo luận với bạn sau.
 
 - **Bật / tắt**: nút `🌙 AFK: tắt` / `🌙 AFK: bật` đầu hàng nút của pane, hoặc `/conductor afk [on|off]` (không tham số thì đảo). Đang bật thì có dòng mờ: đã chạy bao lâu, số lượt tự tiếp, hoặc "chờ quota tới HH:mm". Trạng thái theo phiên, mặc định tắt, không mang sang phiên khác; reload plugin giữa chừng vẫn giữ. `/conductor off` tắt luôn AFK.
-- **Cách dùng**: bật AFK, gõ yêu cầu như bình thường. Quy tắc AFK được gắn kèm tin nhắn của bạn (không đổi system prompt, giữ prompt cache): lập TodoWrite, giao worker song song, không hỏi, tự chọn phương án an toàn và ghi lý do, phần kẹt ghi vào `cho_tra_loi` kèm đáp án đề xuất, mỗi phần xong phải kiểm tra và review.
-- **Tự tiếp**: mỗi khi lượt của điều phối kết thúc, plugin gửi lời nhắc "tiếp tục phần còn lại" (gộp nhắc review nếu còn code chưa review). Còn subagent / việc nền chạy thì không nhắc ngay mà đặt mốc dự phòng 10 phút: tới mốc mà phiên rảnh, không có lượt mới thì tự tiếp (subagent còn chạy thì gia hạn, tối đa 60 phút). Đang trong lượt thì nhịp phút không gửi lời nhắc (không có hai lời nhắc chồng nhau); gửi lời nhắc lỗi thì thử lại sau 1, 5, 15 phút rồi tắt AFK. Khi AFK bật, chốt chặn kết thúc (Stop) cho qua vì lời nhắc tự tiếp đã gộp nhắc review. Điều phối gọi `afk_xong` khi hết việc: AFK tắt, điều phối viết báo cáo (đã xong gì, kiểm tra thế nào, quyết định đã tự chọn, phần chưa làm) và đưa các câu hỏi còn chờ lên AskUserQuestion.
+- **Cách dùng**: bật AFK, gõ yêu cầu như bình thường. Quy tắc AFK được gắn kèm tin nhắn của bạn (không đổi system prompt, giữ prompt cache): lập TodoWrite, giao worker song song, chủ động làm hết phần làm được. Chỗ cần chốt mà dễ đảo ngược thì chọn giả định hợp lý, làm luôn và ghi lại; chỉ bỏ qua phần mà đoán sai thì gây hại hoặc khó đảo ngược. Việc cần chốt gom vào `cho_tra_loi`, tới cuối mới hỏi. Mỗi phần xong phải chạy build / test, và review nếu rủi ro thường / cao.
+- **Tự tiếp**: mỗi khi lượt của điều phối kết thúc, plugin gửi lời nhắc "tiếp tục phần còn lại" (gộp nhắc review nếu còn code chưa review). Còn subagent / việc nền chạy thì không nhắc ngay mà đặt mốc dự phòng 10 phút: tới mốc mà phiên rảnh, không có lượt mới thì tự tiếp (subagent còn chạy thì gia hạn, tối đa 60 phút). Đang trong lượt thì nhịp phút không gửi lời nhắc (không có hai lời nhắc chồng nhau); gửi lời nhắc lỗi thì thử lại sau 1, 5, 15 phút rồi tắt AFK. Khi AFK bật, chốt chặn kết thúc (Stop) cho qua vì lời nhắc tự tiếp đã gộp nhắc review. Điều phối gọi `afk_xong` khi hết việc; TodoWrite còn mục dở thì lần gọi đầu bị từ chối kèm danh sách mục còn lại để làm tiếp hoặc ghi lý do kẹt, gọi lại lần hai thì cho qua (bạn gửi yêu cầu mới thì lại phải rà từ đầu). Sau đó AFK tắt, điều phối viết báo cáo (đã xong gì, kiểm tra thế nào, giả định đã tự chọn, phần chưa làm) và đưa các câu hỏi còn chờ lên AskUserQuestion.
 - **Không hỏi**: khi AFK bật, AskUserQuestion ở phiên chính bị từ chối kèm lời dặn ghi câu hỏi bằng `cho_tra_loi`.
 - **Hết quota**: `giao_viec` hết quota thì điều phối tự làm bằng subagent nếu tài khoản điều phối còn quota, không thì dừng lượt; plugin tự gọi tiếp lúc giờ đặt lại + 1 phút (chưa biết giờ thì 30 phút). Lượt lỗi khác: thử lại sau 1, 5, 15 phút rồi tắt AFK.
 - **Phanh** (tắt AFK, toast, lý do hiện trên pane): bạn bấm Stop; hai lượt tự tiếp liền không gọi tool nào; ba lượt tự tiếp liền có gọi `giao_viec` / Agent mà không việc nào thành công (bị từ chối vì quota thì không tính); quá `afkMaxHours` (mặc định 8); bạn tắt. Gõ tin nhắn thường khi AFK bật thì AFK vẫn giữ.
@@ -192,6 +217,7 @@ Cấu hình (`userConfig`, sửa trong `/config` hoặc `pluginConfigs.conductor
 | `openPanel` | `true` | Tự mở pane khi bắt đầu phiên |
 | `modelNhe` / `modelThuong` / `modelKho` | `haiku` / `sonnet` / `opus` | Model theo mức việc |
 | `max5h` / `max7d` | `85` / `90` | Ngưỡng mềm (%): tài khoản dưới ngưỡng được ưu tiên; qua ngưỡng vẫn giao nếu chưa hết 100% |
+| `reviewNheMaxDong` | `10` | Số dòng đổi tối đa (cộng dồn) của thay đổi nhẹ không cần review; `0` = luôn review |
 | `afkMaxHours` | `8` | Chế độ AFK tự tắt sau chừng này giờ |
 | `workerPermission` | `auto` | Chế độ quyền của worker: `auto` (mặc định) hoặc `acceptEdits` (hành vi cũ); giá trị khác coi là `auto` |
 | `activePenalty` | `15` | Điểm phạt tài khoản đang đăng nhập |

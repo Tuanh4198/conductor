@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Hook } from 'claude-code'
+import type { EngineInterface, Hook, RenderSurface } from 'claude-code'
 
 import type { AfkState, ConductorJob, ConductorNode, ConductorQuestion, ConductorStep, ConductorTodo, PrioLevel, PrioMap, QuotaAccount } from '../types'
 import { KIND_LABEL, fmtAgo, jobEnd, mutateJobs, readJobs, sameDir, withTimeout } from './journal.tsx'
@@ -373,7 +373,7 @@ const MAX_TODO_LINES = 8
 export async function renderPane(
   $: EngineInterface,
   e: RenderEvent,
-  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void; onUpdate: () => void; onReload: () => void; onAfk: () => void },
+  quotaOpts: { onRefresh: () => void; max5h: number; max7d: number; onResume: (j: ConductorJob) => void; onDismiss: (id: string) => void; onUpdate: () => void; onReload: () => void; onAfk: () => void; onTemplate: (surface: RenderSurface) => void },
 ) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const t = await read($, tree)
@@ -590,6 +590,9 @@ export async function renderPane(
             <Text color={afkState.on ? 'claude' : undefined} dimColor={!afkState.on} bold={afkState.on}>
               {afkState.on ? '🌙 AFK: bật' : '🌙 AFK: tắt'}
             </Text>
+          </Button>
+          <Button key="brief-template" plain onPress={press => quotaOpts.onTemplate(press.surface)}>
+            <Text dimColor>📝 Mẫu việc</Text>
           </Button>
           <Button key="expand-all" plain onPress={() => void expandAll()}>
             <Text dimColor>▾ Mở hết</Text>
