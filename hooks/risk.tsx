@@ -5,7 +5,7 @@ import type { GitDelta } from './gitsnap.tsx'
 import { type PathCtx, isDocFile, isScratchPath } from './guard.tsx'
 
 /** Một thay đổi file. `lines` = số dòng đổi thật; undefined = không xác định được (ghi cả file, replace_all, sửa bằng Bash…). */
-export type RiskChange = { path: string; lines?: number }
+export type RiskChange = { path: string; lines?: number; repo?: string }
 
 export const RISK_NONE: RiskState = { level: '', lines: 0, files: [], reason: '' }
 export const RISK_LOG: RiskLog = { seq: 0, mark: 0, parts: [] }
@@ -44,7 +44,7 @@ const wordsOf = (segment: string): string[] =>
     .filter(Boolean)
 
 /** Bỏ phần thư mục làm việc ở đầu, để tên repo / thư mục cha ("auth-service") không làm mọi file thành nhạy cảm. */
-function relativeTo(path: string, cwd = ''): string {
+export function relativeTo(path: string, cwd = ''): string {
   const p = path.replace(/\\/g, '/')
   const base = `${cwd.replace(/\\/g, '/').replace(/\/+$/, '')}/`
   return base.length > 1 && p.toLowerCase().startsWith(base.toLowerCase()) ? p.slice(base.length) : p
@@ -108,10 +108,12 @@ export function addRisk(state: RiskState, changes: readonly RiskChange[], maxLin
   return changes.reduce((s, c): RiskState => {
     if (c.path && isDocFile(c.path)) return s
     const rel = relativeTo(c.path, cwd)
+    // File trong repo con: so vùng nhạy cảm theo đường dẫn tính từ gốc repo con (tên repo không tính), lý do vẫn giữ tên repo.
+    const inRepo = c.repo && rel.toLowerCase().startsWith(`${c.repo.toLowerCase()}/`) ? rel.slice(c.repo.length + 1) : undefined
     const files = s.files.some(f => f.toLowerCase() === rel.toLowerCase()) ? s.files : [...s.files, rel].slice(0, LIGHT_MAX_FILES + 1)
     const lines = s.lines + (c.lines ?? 0)
     const [level, reason]: [RiskLevel, string] =
-      c.path && isHighRiskPath(c.path, cwd)
+      c.path && (inRepo !== undefined ? isHighRiskPath(inRepo) : isHighRiskPath(c.path, cwd))
         ? ['cao', rel]
         : !c.path
           ? ['thuong', 'không xác định được file đổi']
@@ -128,7 +130,7 @@ export function addRisk(state: RiskState, changes: readonly RiskChange[], maxLin
 }
 
 /** Dạng so sánh của đường dẫn: tuyệt đối (ghép `base`), bỏ '.' / '..', gạch xuôi, NFC; ổ đĩa Windows thì không phân biệt hoa thường. */
-function pathKey(path: string, base = ''): string {
+export function pathKey(path: string, base = ''): string {
   const p = path.replace(/\\/g, '/')
   const full = (/^([a-z]:)?\//i.test(p) ? p : `${base.replace(/\\/g, '/')}/${p}`).normalize('NFC')
   const out: string[] = []
@@ -148,14 +150,26 @@ function pathKey(path: string, base = ''): string {
  */
 export function workerChanges(edits: readonly RiskChange[], commands: readonly RiskChange[], git: GitDelta | undefined, ctx: PathCtx = {}): RiskChange[] {
   const inRepo = edits.filter(e => !isScratchPath(e.path, ctx))
-  if (!git) return [...inRepo, ...commands, { path: '' }]
+  if (!git) return tagRepos([...inRepo, ...commands, { path: '' }], undefined, ctx.cwd)
   if (!inRepo.length && !commands.length && !git.changes.length) return [{ path: '' }]
   const edited = inRepo.map(e => ({ ...e, key: pathKey(e.path, ctx.cwd) }))
-  const seen = git.changes.map(c => ({ ...c, key: pathKey(c.path, git.root), isDir: c.path.endsWith('/') }))
+  // Repo con: đường dẫn tính từ gốc repo con; mục không xác định được không dùng để kiểm chứng Edit nào.
+  const seen = git.changes.map(c => ({ ...c, key: pathKey(c.path, c.root ?? git.root), isDir: c.path.endsWith('/') }))
+  const known = seen.filter(c => !c.isUnknown)
   const isSame = (e: { key: string }, c: { key: string; isDir: boolean }) => (c.isDir ? e.key.startsWith(`${c.key}/`) : e.key === c.key)
-  const own = edited.map(({ key, ...e }): RiskChange => (seen.some(c => isSame({ key }, c)) ? e : { path: isDocFile(e.path) ? '' : e.path }))
-  const others = seen.filter(c => !isDocFile(c.path) && (c.isDeleted || !edited.some(e => isSame(e, c))))
-  return [...own, ...commands, ...others.map((c): RiskChange => ({ path: c.path }))]
+  const own = edited.map(({ key, ...e }): RiskChange => (known.some(c => isSame({ key }, c)) ? e : { path: isDocFile(e.path) ? '' : e.path }))
+  const others = seen.filter(c => c.isUnknown || (!isDocFile(c.path) && (c.isDeleted || !edited.some(e => isSame(e, c)))))
+  return tagRepos([...own, ...commands, ...others.map((c): RiskChange => ({ path: c.root ? `${c.root}/${c.path}` : c.path }))], git.subs, ctx.cwd)
+}
+
+/** Gắn tên repo con cho thay đổi nằm trong nó (theo đường dẫn tính từ thư mục làm việc). */
+function tagRepos(changes: RiskChange[], subs: readonly string[] | undefined, cwd?: string): RiskChange[] {
+  if (!subs?.length) return changes
+  return changes.map(c => {
+    const rel = relativeTo(c.path, cwd).toLowerCase()
+    const repo = subs.find(n => rel.startsWith(`${n.toLowerCase()}/`))
+    return repo ? { ...c, repo } : c
+  })
 }
 
 // ---- Sổ rủi ro theo phần: review bắt đầu thì chốt phần đang ghi; xong thì chỉ xoá các phần trước mốc đó ----

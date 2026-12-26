@@ -5,7 +5,8 @@ import type { AfkState, ConductorJob, ConductorNode, ConductorQuestion, Conducto
 import { BEAT_MS, KIND_LABEL, STALE_MS, THROTTLE_MS, jobsReport, mutateJobs, patchJobs, patchLive, readJobs, resumeText, reviveJob, sameDir, upsertJob, withTimeout } from './journal.tsx'
 import { PANE, addNode, addStep, clearDone, endNode, endStep, ensureMain, failIfRunning, fmtHm, isNewer, markStaleNodes, nodeByToolUse, readPrio, renderPane, stepLabel } from './tree.tsx'
 import { type PathCtx, bashWriteTargets, isAllowedPath } from './guard.tsx'
-import { changesSince, takeSnapshot } from './gitsnap.tsx'
+import { type GitDelta, changesSince, takeSnapshot } from './gitsnap.tsx'
+import { CHECKS_FILE, type CheckResult, changedRepos, checkLine, fixPrompt, isNested, pickChecks, readChecks, repoConfig, repoName, runChecks } from './checks.tsx'
 import { RISK_LOG, type RiskChange, changeOf, clearReviewed, logChanges, markReview, needsReview, reviewMuc, riskLine, totalRisk, workerChanges } from './risk.tsx'
 import { type LiveQuota, applyLive, cmpPcts, effective, fmtIso, fmtWhen, keepNewerLive, leftPct, measureTarget, measuredAt, parseMeasure, parseRateLimitEvent } from './quota.tsx'
 
@@ -51,6 +52,10 @@ const AFK_BURN_MAX = 3
 const AFK_QUOTA_WAIT_MS = 30 * 60_000
 /** Tool todo của phiên (build 2.1.347 chỉ có TodoWrite; không có kiểu input cho TaskCreate / TaskUpdate). */
 const TODO_TOOL = 'TodoWrite'
+/** Số vòng tối đa trả worker sửa lỗi kiểm tra tự động. */
+const MAX_FIX_ROUNDS = 2
+/** Còn dưới chừng này của trần thời gian thì không mở vòng sửa mới. */
+const MIN_FIX_MS = 60_000
 /** Số câu hỏi chờ tối đa; quá thì bỏ câu cũ nhất (và báo trong kết quả tool). */
 const MAX_QUESTIONS = 20
 
@@ -88,7 +93,7 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
  * subagent qua sự kiện spawn; cấu hình chỉ chỉnh ngưỡng mềm, model, thời gian treo, tự mở pane, chế độ quyền của worker.
  */
 type WorkerPermission = 'auto' | 'acceptEdits'
-type Cfg = { model: Record<string, string>; max5h: number; max7d: number; activePenalty: number; idleMs: number; hardMs: number; openPanel: boolean; quotaTtlMs: number; workerPermission: WorkerPermission; afkMaxMs: number; lightMaxLines: number }
+type Cfg = { model: Record<string, string>; max5h: number; max7d: number; activePenalty: number; idleMs: number; hardMs: number; openPanel: boolean; quotaTtlMs: number; workerPermission: WorkerPermission; afkMaxMs: number; lightMaxLines: number; autoCheck: boolean }
 const DEFAULT_CFG: Cfg = {
   model: { nhe: 'haiku', thuong: 'sonnet', kho: 'opus' },
   max5h: 85,
@@ -101,6 +106,7 @@ const DEFAULT_CFG: Cfg = {
   workerPermission: 'auto',
   afkMaxMs: 8 * 3_600_000,
   lightMaxLines: 10,
+  autoCheck: true,
 }
 let CFG: Cfg = DEFAULT_CFG
 
@@ -120,6 +126,7 @@ function readCfg(o: PluginOptions): Cfg {
     workerPermission: str('workerPermission', 'auto') === 'acceptEdits' ? 'acceptEdits' : 'auto',
     afkMaxMs: Math.max(0, num('afkMaxHours', 8)) * 3_600_000,
     lightMaxLines: Math.max(0, num('reviewNheMaxDong', DEFAULT_CFG.lightMaxLines)),
+    autoCheck: typeof o.autoCheck === 'boolean' ? o.autoCheck : DEFAULT_CFG.autoCheck,
   }
 }
 
@@ -166,6 +173,7 @@ QUY TẮC (không cần người dùng nhắc):
 - Không tự gõ lệnh cswap / claude -p bằng Bash; luôn qua tool này.
 - ${BRIEF_RULE}
 - Worker bị ngắt vì treo: gọi lại với tiep_phien = session_id và cùng tai_khoan.
+- Dòng "Kiểm tra: CHƯA ĐẠT" thì việc chưa xong, không báo xong.
 - Sau khi mở lại / reload, hoặc khi người dùng hỏi đã làm gì: gọi viec_da_giao; việc gián đoạn có session_id thì làm tiếp bằng tiep_phien.
 - ${ASK_USER}
 - ${QUESTION_RULE}
@@ -1019,14 +1027,14 @@ type StepHooks = {
   rateLimit?: (live: LiveQuota) => Promise<void>
 }
 
-async function runWorker($: Api, argv: string[], input: string, label: string, steps: StepHooks): Promise<WorkerOutcome> {
+async function runWorker($: Api, argv: string[], input: string, label: string, steps: StepHooks, hardMs = CFG.hardMs): Promise<WorkerOutcome> {
   const out: WorkerOutcome = { how: 'xong', code: null, steps: 0, stderr: '' }
   const stream = $.process.spawn({ argv, input, env: { CLAUDE_CODE_FORCE_SESSION_PERSISTENCE: '1', CONDUCTOR_WORKER: '1' } })
   const startedAt = await $.clock.now()
   let stop: ((how: 'treo' | 'tran') => void) | undefined
   const stopped = new Promise<'treo' | 'tran'>(res => (stop = res))
   let idle = $.clock.after(CFG.idleMs, () => stop?.('treo'))
-  const hard = $.clock.after(CFG.hardMs, () => stop?.('tran'))
+  const hard = $.clock.after(hardMs, () => stop?.('tran'))
   let buf = ''
 
   try {
@@ -1830,6 +1838,7 @@ export const register: Register = (on, options) => {
       if (!canEdit) argv.push('--disallowedTools', 'Edit,Write,NotebookEdit', ...READONLY_DENY_BASH)
       argv.push('--permission-mode', 'auto')
     } else if (canEdit) argv.push('--permission-mode', 'acceptEdits') // hành vi cũ
+    const baseArgv = [...argv] // vòng sửa lỗi kiểm tra: cùng tài khoản, cùng model, --resume phiên của worker
     if (input.tiep_phien) argv.push('--resume', input.tiep_phien)
 
     const nodeId = `cli-${e.tool_use_id || ++stepSeq}`
@@ -1898,7 +1907,7 @@ export const register: Register = (on, options) => {
       const oldMark = loai === 'review' && input.tiep_phien && prior?.state !== 'ok' ? (reviewMarks.get(input.tiep_phien) ?? 0) : undefined
       const mark = oldMark ?? (loai === 'review' ? await startReview($) : 0)
       const isMarkLost = oldMark !== undefined && !reviewMarks.has(input.tiep_phien ?? '')
-      const w = await runWorker($, argv, prompt, `${model}@${account.number}`, {
+      const hooks: StepHooks = {
         start: async (id, tool, label, toolInput) => {
           if (EDIT_TOOLS.has(tool)) pending.set(id, [changeOf(tool, toolInput)])
           else if (tool === 'Bash' || tool === 'PowerShell') {
@@ -1927,12 +1936,97 @@ export const register: Register = (on, options) => {
         },
         // Quota trực tiếp của đúng tài khoản worker đang chạy.
         rateLimit: live => recordLive($, live, () => account.number),
-      })
-      await quiet(endNode($, nodeId, w.how === 'xong' ? 'ok' : w.how === 'loi' ? 'err' : 'hang', w.cost))
+      }
+      const label = `${model}@${account.number}`
+      let w = await runWorker($, argv, prompt, label, hooks)
+      let delta: GitDelta | undefined = canEdit ? await changesSince($, gitBefore) : undefined
+      // Tự kiểm tra: chỉ việc cho_sua xong bình thường; lỗi thật thì trả đúng worker đó sửa, tối đa MAX_FIX_ROUNDS vòng.
+      let checkText = ''
+      let isCheckFailed = false
+      if (canEdit && w.how === 'xong' && CFG.autoCheck) {
+        const cfg = await readChecks($)
+        const original = w.result // tóm tắt gốc của worker luôn đứng đầu; vòng sửa nối phía sau
+        const fixNotes: string[] = []
+        let rounds = 0
+        let steps = w.steps
+        let cost = w.cost
+        const stepIds = new Map<CheckResult['check'], string>()
+        for (;;) {
+          const touched = changedRepos(delta, edits, cfg.repos, ctx.cwd)
+          const missing = touched.filter(r => !repoConfig(cfg.repos, r.root)).map(r => repoName(r.root))
+          const notes = cfg.error ? [`Kiểm tra: ${cfg.error} — không tự kiểm tra.`] : missing.length ? [`Kiểm tra: chưa khai cho repo ${missing.join(', ')} (${CHECKS_FILE}).`] : []
+          const plan = touched.flatMap(r => {
+            const rc = repoConfig(cfg.repos, r.root)
+            const checks = rc ? pickChecks(rc.checks, r.files) : []
+            return rc && checks.length ? [{ root: rc.path, checks }] : []
+          })
+          if (!plan.length) {
+            checkText = notes.join('\n')
+            break
+          }
+          const results = (
+            await Promise.all(
+              plan.map(p =>
+                runChecks(
+                  $,
+                  p.root,
+                  p.checks,
+                  startedAt + CFG.hardMs,
+                  async c => {
+                    const id = `chk-${++stepSeq}`
+                    stepIds.set(c, id)
+                    await quiet(addStep($, nodeId, { id, tool: 'Kiểm tra', label: c.name, state: 'run' }))
+                    await refreshStatus($, ` · ${label}: đang kiểm tra ${c.name}`)
+                  },
+                  r => quiet(endStep($, nodeId, stepIds.get(r.check) ?? '', r.how === 'dat' ? 'ok' : 'err')),
+                ),
+              ),
+            )
+          ).flat()
+          const fails = results.filter(r => r.how === 'loi')
+          const now = await $.clock.now()
+          const left = CFG.hardMs - (now - startedAt)
+          // Việc cho_sua khác đang chạy ở thư mục lồng với repo lỗi (hoặc không rõ thư mục): chỉ báo, không tự trả worker sửa.
+          const isBusy =
+            fails.length > 0 &&
+            (await readJobs($).catch(() => [] as ConductorJob[])).some(
+              j => j.id !== jobId && j.state === 'run' && j.choSua && now - j.beatAt < STALE_MS && (!j.cwd || plan.some(p => isNested(j.cwd, p.root))),
+            )
+          const stopWhy = isBusy
+            ? 'có việc khác đang sửa cùng repo, không tự trả worker sửa'
+            : !w.sessionId
+              ? 'không có session_id để trả worker sửa'
+              : left < MIN_FIX_MS
+                ? 'hết trần thời gian của việc'
+                : ''
+          if (!fails.length || rounds >= MAX_FIX_ROUNDS || stopWhy) {
+            isCheckFailed = fails.length > 0
+            checkText = [checkLine(results, rounds, fails.length ? stopWhy : ''), ...notes].join('\n')
+            break
+          }
+          rounds++
+          const fixed = await runWorker($, [...baseArgv, '--resume', w.sessionId ?? ''], fixPrompt(fails), label, hooks, left)
+          steps += fixed.steps
+          if (fixed.cost !== undefined) cost = (cost ?? 0) + fixed.cost
+          fixNotes.push(`Vòng sửa ${rounds}: ${fixed.result ?? '(worker không trả kết quả cuối)'}`)
+          const result = [original ?? '(worker không trả kết quả cuối)', ...fixNotes].join('\n\n')
+          w = { ...fixed, result, sessionId: fixed.sessionId ?? w.sessionId, steps, ...(cost !== undefined ? { cost } : {}) }
+          delta = await changesSince($, gitBefore)
+          if (w.how !== 'xong') {
+            // Vòng sửa treo / lỗi: xử lý như worker treo / lỗi (phần dưới), kiểm tra coi là chưa đạt.
+            isCheckFailed = true
+            checkText = `Kiểm tra: CHƯA ĐẠT — vòng sửa ${rounds} không xong → việc CHƯA được báo xong.`
+            break
+          }
+        }
+        await refreshStatus($)
+      }
+      const ended = w.how === 'xong' && !isCheckFailed ? 'ok' : w.how === 'xong' || w.how === 'loi' ? 'err' : 'hang' // kiểm tra CHƯA ĐẠT: không hiện như xong sạch
+      await quiet(endNode($, nodeId, ended, w.cost))
       const gitStatus = await gitLines($)
       const endedAt = await $.clock.now()
       const fin: Partial<ConductorJob> = {
-        state: w.how === 'xong' ? 'ok' : w.how === 'loi' ? 'err' : 'hang',
+        state: ended,
         beatAt: endedAt,
         endedAt,
         stepCount: (prior?.stepCount ?? 0) + w.steps,
@@ -1940,16 +2034,18 @@ export const register: Register = (on, options) => {
         changed: changedPaths(gitStatus),
       }
       if (w.sessionId) fin.workerSession = w.sessionId
-      if (w.result) fin.result = w.result.slice(0, 600)
+      // Kiểm tra CHƯA ĐẠT: dòng "Kiểm tra: …" rút gọn (không kèm đuôi output) đứng sau tóm tắt gốc, tóm tắt gốc cắt ngắn để chừa chỗ.
+      const brief = isCheckFailed ? (checkText.split('\n')[0] ?? '').slice(0, 250) : ''
+      if (w.result || brief) fin.result = brief ? `${(w.result ?? '').slice(0, 600 - brief.length - 1)}\n${brief}` : (w.result ?? '').slice(0, 600)
       if (w.cost !== undefined) fin.cost = w.cost
       pendingFinal = fin
       isJobDone = await journal($, jobs => patchJobs(jobs, jobId, fin)) // chỉ true khi thật sự đã ghi; false thì `finally` ghi lại một lần
       let riskNow: RiskState | undefined
       if (canEdit) {
         edits.push(...[...pending.values()].flat().map(c => ({ path: c.path }))) // bị ngắt giữa lời gọi: không biết đã ghi chưa
-        const changes = workerChanges(edits, commands, await changesSince($, gitBefore), ctx)
+        const changes = workerChanges(edits, commands, delta, ctx)
         // Việc bị ngắt / lỗi thì phần sửa đang dở: không tin số dòng, từ mức thường trở lên.
-        riskNow = await recordChanges($, w.how === 'xong' ? changes : changes.map(c => ({ path: c.path })), ctx.cwd)
+        riskNow = await recordChanges($, w.how === 'xong' ? changes : changes.map(({ lines, ...c }) => (void lines, c)), ctx.cwd)
       }
       if (loai === 'review') {
         if (w.how === 'xong') {
@@ -1966,7 +2062,8 @@ export const register: Register = (on, options) => {
       const lines = [
         `[${P}] ${loai !== 'lam' ? `${loai} · ` : ''}${model} · ${why} · ${state} · ${w.steps} bước${w.cost !== undefined ? ` · ước tính ${w.cost.toFixed(2)} USD` : ''}`,
         `session_id: ${w.sessionId ?? '(không có)'} · tai_khoan: ${account.number}`,
-        ...(riskNow ? [riskLine(riskNow, w.how === 'xong')] : []),
+        ...(riskNow ? [riskLine(riskNow, w.how === 'xong' && !isCheckFailed)] : []),
+        ...(checkText ? [checkText] : []),
         ...(isMarkLost ? ['Không tính là đã review (mất mốc bắt đầu của review cũ), hãy mở review mới (không truyền tiep_phien).'] : []),
       ]
       if (w.how !== 'xong') {

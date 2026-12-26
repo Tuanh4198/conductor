@@ -4,6 +4,7 @@ import type { On } from 'claude-code'
 import { mergeJobs } from '../hooks/journal.tsx'
 import { applyLive, effective, keepNewerLive, measureTarget } from '../hooks/quota.tsx'
 import { parseStatus } from '../hooks/gitsnap.tsx'
+import { changedRepos, parseChecks, pickChecks } from '../hooks/checks.tsx'
 import { RISK_LOG, RISK_NONE, addRisk, changeOf, changedLineCount, clearReviewed, isHighRiskPath, logChanges, markReview, riskLine, totalRisk, workerChanges } from '../hooks/risk.tsx'
 import { isNewer } from '../hooks/tree.tsx'
 import type { QuotaAccount } from '../types'
@@ -3721,4 +3722,290 @@ test('mục 8: người dùng gửi yêu cầu mới trong cùng lần AFK thì 
 test('isNewer so số chứ không so chữ: 0.10.0 mới hơn 0.9.0', async () => {
   expect(isNewer('0.10.0', '0.9.0')).toBe(true)
   expect(isNewer('0.9.0', '0.10.0')).toBe(false)
+})
+
+// ---- 0.11.0: repo con trong thư mục cha + tự chạy kiểm tra ----
+
+/** Một repo git giả: status trước / sau khi worker chạy, file bẩn sẵn bị đổi nội dung, chụp lỗi. */
+type RepoFake = { before?: string; after?: string; edited?: string[]; fail?: boolean }
+type MultiOpts = {
+  /** Repo của chính thư mục làm việc C:/p; không có = C:/p không phải repo. */
+  main?: RepoFake
+  /** Repo con C:/p/<tên>. */
+  subs?: Record<string, RepoFake>
+  /** Nội dung ~/.claude/conductor-checks.json; không có = không có file. */
+  checks?: string
+  /** Kết quả lệnh kiểm tra (lần gọi thứ n); 'throw' = không chạy được. */
+  run?: (argv: readonly string[], n: number) => { exitCode: number | null; out?: string } | 'throw' | 'timeout'
+  /** Các dòng stream-json của từng lần spawn (lần sau dùng phần tử cuối). */
+  workers: string[][]
+  /** Mã thoát của từng lần spawn (mặc định 0). */
+  codes?: number[]
+  /** Việc đặt sẵn trong nhật ký (beatAt tính từ đồng hồ giả). */
+  jobs?: (now: number) => unknown[]
+}
+const CHECK_CFG = JSON.stringify({
+  repos: [
+    {
+      path: 'C:\\p\\auth-service',
+      checks: [
+        { name: 'go build', when: 'backend/', ext: ['.go'], cwd: 'backend', run: ['go', 'build', './...'] },
+        { name: 'tsc', when: ['web/'], run: ['npx', 'tsc', '-b'], timeoutMinutes: 3 },
+      ],
+    },
+  ],
+})
+function multiFake(on: On, o: MultiOpts) {
+  const runs: { argv: string[]; cwd: string; timeoutMs?: number }[] = []
+  const spawned: string[][] = []
+  const inputs: string[] = []
+  const clock = mock.clock(on)
+  mock.store(on, o.jobs ? { jobs: o.jobs(clock.now()) } : {})
+  mock.env(on, { USERPROFILE: 'C:\\u' })
+  on('ui.status', () => ({ value: undefined }))
+  on('tool.call', () => ({ result: {} as never }))
+  on('turn.complete', () => ({ text: '' }))
+  on('session.cwd', () => ({ value: 'C:/p' }) as never)
+  const subs = o.subs ?? {}
+  on('fs.list', () => ({ value: [...Object.keys(subs), 'docs'].map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })) }) as never)
+  on('fs.exists', (_$, e) => {
+    const p = e.path.replace(/\\/g, '/')
+    if (p === 'C:/u/.claude/conductor-checks.json') return { value: o.checks !== undefined } as never
+    if (p === 'C:/p/.git') return { value: !!o.main } as never
+    return { value: Object.keys(subs).some(n => p === `C:/p/${n}/.git`) } as never
+  })
+  on('fs.read', (_$, e) => ({ value: String(e.path).includes('conductor-checks') ? (o.checks ?? '') : JSON.stringify({ name: 'conductor', version: '0.11.0' }) }) as never)
+  const reply = (exitCode: number, stdout = '') => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+  on('process.run', async (_$, e) => {
+    const cwd = String(e.init?.cwd ?? '').replace(/\\/g, '/')
+    const stdin = String(e.init?.stdin ?? '')
+    if (e.argv[0] === 'cswap') return reply(0, ACCOUNTS({ h5: 10, d7: 10 }))
+    if (e.argv[0] !== 'git') {
+      runs.push({ argv: [...e.argv], cwd, ...(e.init?.timeoutMs ? { timeoutMs: e.init.timeoutMs } : {}) })
+      const r = o.run?.(e.argv, runs.length) ?? { exitCode: 0 }
+      if (r === 'throw') throw new Error('Executable not found: go')
+      if (r === 'timeout') {
+        await clock.advance(e.init?.timeoutMs ?? 0) // chạy hết thời hạn rồi mới thoát (bị ngắt)
+        return reply(1)
+      }
+      return reply(r.exitCode as number, r.out ?? '')
+    }
+    const name = cwd.startsWith('C:/p/') ? cwd.slice(5) : ''
+    const repo = name ? subs[name] : o.main
+    if (!repo || repo.fail) return reply(128)
+    const isAfter = spawned.length > 0
+    const has = (x: string) => e.argv.includes(x)
+    if (has('--show-toplevel')) return reply(0, `C:/p${name ? `/${name}` : ''}\n`)
+    if (has('--verify')) return reply(0, 'h1\n')
+    if (has('hash-object')) return reply(0, stdin.trim().split('\n').map(f => (isAfter && repo.edited?.some(x => f.endsWith(`/${x}`)) ? `new-${f}` : `old-${f}`)).join('\n') + '\n')
+    if (has('-z')) return reply(0, (isAfter ? (repo.after ?? '') : (repo.before ?? '')).replace(/\n/g, '\0'))
+    return reply(0, isAfter ? (repo.after ?? '') : '')
+  })
+  on('process.spawn', async function* (_$, e) {
+    spawned.push([...e.argv])
+    inputs.push(String((e as { input?: unknown }).input ?? ''))
+    for (const l of o.workers[spawned.length - 1] ?? o.workers[o.workers.length - 1] ?? []) yield { stream: 'stdout' as const, text: l + '\n' }
+    return { value: { code: o.codes?.[spawned.length - 1] ?? 0, signal: null } }
+  })
+  return { runs, spawned, inputs, clock }
+}
+const subEdit = (file: string) => ({ name: 'Edit', input: { file_path: `C:/p/${file}`, old_string: 'x', new_string: 'y' } })
+const giao = async ($: { tool: { call: (x: never) => Promise<unknown> } }) => textOf((await $.tool.call({ tool: TOOL, viec: 'sửa', cho_sua: true } as never)) as never)
+
+test('repo con: sửa nhỏ trong repo con tên "auth-service" là mức nhẹ (tên repo không tính nhạy cảm)', async ($, on) => {
+  multiFake(on, { main: { after: '?? auth-service/\n' }, subs: { 'auth-service': { after: ' M src/a.ts\n' } }, workers: [toolLines([subEdit('auth-service/src/a.ts')])] })
+  const t = await giao($)
+  expect(t).toContain('Rủi ro: nhẹ (1 dòng, 1 file)') // mục "auth-service/" của repo cha không tính trùng
+})
+
+test('repo con: file nhạy cảm trong repo con là mức cao, lý do có tên repo con', async ($, on) => {
+  multiFake(on, { main: {}, subs: { 'auth-service': { after: '?? db/migrations/001.sql\n' }, web: {} }, workers: [toolLines([])] })
+  expect(await giao($)).toContain('Rủi ro: cao (auth-service/db/migrations/001.sql)')
+})
+
+test('repo con: thư mục cha không phải repo git vẫn chụp các repo con', async ($, on) => {
+  multiFake(on, { subs: { svc: { after: ' M a.ts\n' } }, workers: [toolLines([subEdit('svc/a.ts')])] })
+  expect(await giao($)).toContain('Rủi ro: nhẹ (1 dòng, 1 file)')
+})
+
+test('repo con: một repo con chụp lỗi thì phần đó không xác định được (phải review)', async ($, on) => {
+  multiFake(on, { main: {}, subs: { a: { after: ' M x.ts\n' }, b: { fail: true } }, workers: [toolLines([subEdit('a/x.ts')])] })
+  expect(await giao($)).toContain('Rủi ro: thường (không rõ số dòng đổi ở b/)')
+})
+
+test('repo con: quá 12 repo con thì phần thừa không xác định được', async ($, on) => {
+  const subs = Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`s${String(i).padStart(2, '0')}`, {}])) as Record<string, RepoFake>
+  subs.s00 = { after: ' M x.ts\n' }
+  const { spawned } = multiFake(on, { main: {}, subs, workers: [toolLines([subEdit('s00/x.ts')])] })
+  expect(await giao($)).toContain('Rủi ro: thường (không rõ số dòng đổi ở s12/)')
+  expect(spawned.length).toBe(1)
+})
+
+test('kiểm tra: đọc cấu hình, khớp when / ext, file hỏng báo câu dễ hiểu', async () => {
+  const cfg = parseChecks(CHECK_CFG)
+  if ('error' in cfg) throw new Error(cfg.error)
+  const checks = cfg.repos[0]?.checks ?? []
+  const names = (files?: string[]) => pickChecks(checks, files).map(c => c.name)
+  expect(names(['backend/a.go'])).toEqual(['go build'])
+  expect(names(['backend/x.ts'])).toEqual([]) // ext không khớp
+  expect(names(['web/a.tsx', 'go.mod'])).toEqual(['tsc'])
+  expect(names(undefined)).toEqual(['go build', 'tsc'])
+  expect(checks[1]?.timeoutMs).toBe(3 * 60_000)
+  expect(parseChecks('{bad')).toEqual({ error: '~/.claude/conductor-checks.json không phải JSON hợp lệ' })
+  expect(parseChecks('{"repos":[{"path":"C:/r","checks":[{"name":"x","run":"go build"}]}]}')).toEqual({ error: 'repos[0].checks[0].run phải là mảng chuỗi (argv), vd ["go","build","./..."]' })
+  // Không xác định được file đổi: repo trong cấu hình mà Edit chạm tới, mọi kiểm tra; tài liệu không tính.
+  expect(changedRepos(undefined, [{ path: 'C:/p/auth-service/a.go' }], cfg.repos, 'C:/p')).toEqual([{ root: 'C:\\p\\auth-service' }])
+  expect(changedRepos(undefined, [{ path: 'C:/p/auth-service/README.md' }], cfg.repos, 'C:/p')).toEqual([])
+})
+
+const CHECK_BASE = { main: {}, subs: { 'auth-service': { after: ' M backend/a.go\n' } }, checks: CHECK_CFG }
+const GO_EDIT = toolLines([subEdit('auth-service/backend/a.go')])
+
+test('kiểm tra: đạt, chỉ chạy kiểm tra khớp file đổi, trong đúng thư mục', async ($, on) => {
+  const { runs } = multiFake(on, { ...CHECK_BASE, workers: [GO_EDIT] })
+  const t = await giao($)
+  expect(runs).toEqual([{ argv: ['go', 'build', './...'], cwd: 'C:/p/auth-service/backend', timeoutMs: 5 * 60_000 }])
+  expect(t).toContain('Kiểm tra: đạt (go build).')
+  expect(t).toContain('Rủi ro: nhẹ')
+})
+
+test('kiểm tra: lỗi thì trả đúng worker sửa (--resume, cùng tài khoản, cùng model) rồi đạt', async ($, on) => {
+  const fail = (_a: readonly string[], n: number) => (n === 1 ? { exitCode: 1, out: 'a.go:3: undefined: foo' } : { exitCode: 0 })
+  const { runs, spawned, inputs } = multiFake(on, { ...CHECK_BASE, workers: [GO_EDIT], run: fail })
+  const t = await giao($)
+  expect(runs.length).toBe(2)
+  expect(spawned.length).toBe(2)
+  expect(spawned[1]?.slice(0, 7)).toEqual(spawned[0]?.slice(0, 7))
+  expect(spawned[1]?.slice(-2)).toEqual(['--resume', 's'])
+  expect(inputs[1]).toContain('go build ./...')
+  expect(inputs[1]).toContain('Mã thoát: 1')
+  expect(inputs[1]).toContain('a.go:3: undefined: foo')
+  expect(inputs[1]).toContain('KHÔNG tắt')
+  expect(t).toContain('Kiểm tra: đạt (go build) sau 1 lần sửa.')
+  expect(t).toContain('2 bước') // bước của cả vòng sửa
+})
+
+test('kiểm tra: hết 2 vòng sửa vẫn lỗi thì CHƯA ĐẠT, không được báo xong', async ($, on) => {
+  const { runs, spawned } = multiFake(on, { ...CHECK_BASE, workers: [GO_EDIT], run: () => ({ exitCode: 2, out: 'lỗi build' }) })
+  const t = await giao($)
+  expect(spawned.length).toBe(3)
+  expect(runs.length).toBe(3)
+  expect(t).toContain('Kiểm tra: CHƯA ĐẠT sau 2 lần sửa: go build (exit 2)')
+  expect(t).toContain('lỗi build')
+  expect(t).toContain('CHƯA được báo xong')
+  expect(t).not.toContain('không cần review')
+})
+
+test('kiểm tra: lệnh không chạy được thì báo, không trả worker sửa', async ($, on) => {
+  const { spawned } = multiFake(on, { ...CHECK_BASE, workers: [GO_EDIT], run: () => 'throw' })
+  const t = await giao($)
+  expect(spawned.length).toBe(1)
+  expect(t).toContain('Kiểm tra: không chạy được go build (go build ./...)')
+})
+
+test('kiểm tra: file cấu hình hỏng thì báo trong kết quả, không chạy, không chặn việc', async ($, on) => {
+  const { runs } = multiFake(on, { ...CHECK_BASE, checks: '{bad', workers: [GO_EDIT] })
+  const t = await giao($)
+  expect(runs).toEqual([])
+  expect(t).toContain('Kiểm tra: ~/.claude/conductor-checks.json không phải JSON hợp lệ')
+  expect(t).toContain('Rủi ro: nhẹ')
+})
+
+test('kiểm tra: repo chưa khai thì nói rõ', async ($, on) => {
+  const { runs } = multiFake(on, { main: {}, subs: { other: { after: ' M a.go\n' } }, checks: CHECK_CFG, workers: [toolLines([subEdit('other/a.go')])] })
+  expect(await giao($)).toContain('Kiểm tra: chưa khai cho repo other (~/.claude/conductor-checks.json).')
+  expect(runs).toEqual([])
+})
+
+test('kiểm tra: có việc cho_sua khác đang chạy cùng thư mục thì chỉ báo, không trả worker', async ($, on) => {
+  const other = (now: number) => [{ id: 'j-khac', convId: 'c', cwd: 'C:/p', title: 'x', brief: 'x', muc: 'thuong', model: 'sonnet', account: 3, choSua: true, state: 'run', startedAt: now, beatAt: now, stepCount: 0, lastSteps: [] }]
+  const { spawned } = multiFake(on, { ...CHECK_BASE, workers: [GO_EDIT], run: () => ({ exitCode: 1, out: 'x' }), jobs: other })
+  const t = await giao($)
+  expect(spawned.length).toBe(1)
+  expect(t).toContain('Kiểm tra: CHƯA ĐẠT: go build (exit 1) — có việc khác đang sửa cùng repo')
+})
+
+test('kiểm tra: chỉ đổi tài liệu thì không chạy', async ($, on) => {
+  const { runs } = multiFake(on, { main: {}, subs: { 'auth-service': { after: ' M README.md\n' } }, checks: CHECK_CFG, workers: [toolLines([subEdit('auth-service/README.md')])] })
+  const t = await giao($)
+  expect(runs).toEqual([])
+  expect(t).not.toContain('Kiểm tra')
+})
+
+test('kiểm tra: không xác định được file đổi thì chạy mọi kiểm tra của repo Edit chạm tới', async ($, on) => {
+  const { runs } = multiFake(on, { main: { fail: true }, subs: { 'auth-service': {} }, checks: CHECK_CFG, workers: [GO_EDIT] })
+  await giao($)
+  expect(runs.map(r => r.argv[0])).toEqual(['go', 'npx'])
+})
+
+test('kiểm tra: autoCheck = false thì không chạy', { options: { autoCheck: false } }, async ($, on) => {
+  const { runs } = multiFake(on, { ...CHECK_BASE, workers: [GO_EDIT] })
+  expect(await giao($)).not.toContain('Kiểm tra')
+  expect(runs).toEqual([])
+})
+
+const RESULT_LINES = (r: string) => [...GO_EDIT.slice(0, -1), OKLINE(r)]
+
+test('kiểm tra: vòng sửa giữ tóm tắt gốc ở đầu (cả kết quả lẫn nhật ký), nối "Vòng sửa N"', async ($, on) => {
+  multiFake(on, { ...CHECK_BASE, workers: [RESULT_LINES('tóm tắt gốc'), RESULT_LINES('đã sửa lỗi')], run: (_a, n) => ({ exitCode: n === 1 ? 1 : 0 }) })
+  const t = await giao($)
+  expect(t).toContain('tóm tắt gốc\n\nVòng sửa 1: đã sửa lỗi')
+  const log = textOf((await $.tool.call({ tool: 'mcp__conductor__viec_da_giao', tat_ca_thu_muc: true } as never)) as never)
+  expect(log).toContain('kết quả: tóm tắt gốc Vòng sửa 1')
+})
+
+test('kiểm tra: vòng sửa lỗi vẫn còn tóm tắt gốc', async ($, on) => {
+  multiFake(on, { ...CHECK_BASE, workers: [RESULT_LINES('tóm tắt gốc'), []], codes: [0, 1], run: () => ({ exitCode: 1 }) })
+  const t = await giao($)
+  expect(t).toContain('vòng sửa 1 không xong')
+  expect(t).toContain('tóm tắt gốc\n\nVòng sửa 1: (worker không trả kết quả cuối)')
+})
+
+test('kiểm tra: tính vào trần thời gian của việc; hết giờ thì dừng, không trả worker', { options: { hardMinutes: 1 } }, async ($, on) => {
+  const cfg = JSON.stringify({ repos: [{ path: 'C:/p/auth-service', checks: [{ name: 'go vet', run: ['go', 'vet'] }, { name: 'go build', run: ['go', 'build'] }] }] })
+  const { runs, spawned } = multiFake(on, { ...CHECK_BASE, checks: cfg, workers: [GO_EDIT], run: () => 'timeout' })
+  const t = await giao($)
+  expect(runs.length).toBe(1) // dừng, go build không chạy
+  expect(runs[0]?.timeoutMs).toBeLessThanOrEqual(60_000)
+  expect(spawned.length).toBe(1)
+  expect(t).toContain('không chạy được go vet (go vet): hết trần thời gian của việc')
+})
+
+test('kiểm tra: quá hạn luôn là "không chạy được", không phải lỗi code', async ($, on) => {
+  const { spawned } = multiFake(on, { ...CHECK_BASE, workers: [GO_EDIT], run: () => 'timeout' })
+  const t = await giao($)
+  expect(spawned.length).toBe(1)
+  expect(t).toContain('không chạy được go build (go build ./...): quá hạn 5 phút')
+  expect(t).not.toContain('CHƯA ĐẠT')
+})
+
+test('kiểm tra: exitCode không phải số coi là quá hạn', async ($, on) => {
+  const { spawned } = multiFake(on, { ...CHECK_BASE, workers: [GO_EDIT], run: () => ({ exitCode: null }) })
+  expect(await giao($)).toContain('không chạy được go build')
+  expect(spawned.length).toBe(1)
+})
+
+test('kiểm tra: cwd tuyệt đối hoặc thoát khỏi repo là lỗi cấu hình', async () => {
+  const cfg = (cwd: string) => parseChecks(JSON.stringify({ repos: [{ path: 'C:/r', checks: [{ name: 'x', run: ['go'], cwd }] }] }))
+  const err = { error: 'repos[0].checks[0].cwd phải là thư mục con tính từ gốc repo (không tuyệt đối, không có "..")' }
+  for (const bad of ['../x', 'a\\..\\..\\x', 'C:/x', '/x', '\\x']) expect(cfg(bad)).toEqual(err)
+  expect('error' in cfg('./backend')).toBe(false)
+})
+
+test('kiểm tra CHƯA ĐẠT: nút cây và nhật ký là lỗi, nhật ký giữ dòng "Kiểm tra" trong 600 ký tự', async ($, on) => {
+  multiFake(on, { ...CHECK_BASE, workers: [RESULT_LINES('x'.repeat(900))], run: () => ({ exitCode: 2, out: 'lỗi build' }) })
+  await giao($)
+  const log = textOf((await $.tool.call({ tool: 'mcp__conductor__viec_da_giao', tat_ca_thu_muc: true } as never)) as never)
+  expect(log).toContain('[lỗi]')
+  expect(log).toContain('Kiểm tra: CHƯA ĐẠT sau 2 lần sửa: go build (exit 2)')
+  expect(log).not.toContain('lỗi build')
+})
+
+test('kiểm tra không chạy được: ghi rõ CHƯA KIỂM CHỨNG; hết trần liệt kê cả kiểm tra chưa kịp chạy', { options: { hardMinutes: 1 } }, async ($, on) => {
+  const cfg = JSON.stringify({ repos: [{ path: 'C:/p/auth-service', checks: [{ name: 'go vet', run: ['go', 'vet'] }, { name: 'go build', run: ['go', 'build'] }] }] })
+  multiFake(on, { ...CHECK_BASE, checks: cfg, workers: [GO_EDIT], run: () => 'timeout' })
+  const t = await giao($)
+  expect(t).toContain('CHƯA KIỂM CHỨNG, báo người dùng')
+  expect(t).toContain('không chạy được go vet (go vet): hết trần thời gian của việc')
+  expect(t).toContain('không chạy được go build (go build): hết trần thời gian của việc')
 })

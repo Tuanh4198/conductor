@@ -1,6 +1,6 @@
 {
   "name": "conductor",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Điều phối – thực thi: phiên chính chia việc, worker làm, reviewer kiểm; chọn model và tài khoản theo quota qua cswap; chế độ AFK làm liên tục khi người dùng vắng; pane cây điều phối.",
   "types": "./types/index.d.ts",
   "network": {
@@ -78,6 +78,12 @@
       "title": "Số dòng tối đa của thay đổi nhẹ (không cần review)",
       "description": "Thay đổi nhỏ (tổng cộng dồn không quá chừng này dòng, tối đa 2 file, không tạo / xoá file, không chạm vùng nhạy cảm) thì không bắt review, chỉ chạy build + test. 0 = luôn review.",
       "default": 10
+    },
+    "autoCheck": {
+      "type": "boolean",
+      "title": "Tự chạy kiểm tra sau khi worker sửa code",
+      "description": "Chạy các kiểm tra khai trong ~/.claude/conductor-checks.json (chỉ file ở máy người dùng) khi worker cho_sua xong; lỗi thì trả worker sửa tối đa 2 vòng.",
+      "default": true
     },
     "afkMaxHours": {
       "type": "number",

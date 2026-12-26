@@ -107,17 +107,36 @@ Plugin tự tính rủi ro của code vừa sửa, từ lời gọi Edit / Write
 | Mức | Khi nào | Phải làm gì |
 |---|---|---|
 | Cao | Đường dẫn chạm migration / `.sql`, phân quyền, đăng nhập (auth, login, session, token, keycloak…), middleware, policy, bảo mật, mã hoá, bí mật, upload / import, thanh toán, schema / prisma / alembic, CI, Dockerfile / docker-compose, helm / k8s / terraform, cấu hình môi trường, `internal/ai`, MCP | Bắt review, mặc định mức `kho` |
-| Thường | Còn lại, và mọi trường hợp không xác định được (Write, NotebookEdit, `replace_all`, tạo / xoá file, worker sửa bằng lệnh hay script, worker bị treo / lỗi, làm tiếp việc dở, không chụp được git hoặc quá 400 file bẩn) | Bắt review, mặc định mức `thuong` |
+| Thường | Còn lại, và mọi trường hợp không xác định được (Write, NotebookEdit, `replace_all`, tạo / xoá file, worker sửa bằng lệnh hay script, worker bị treo / lỗi, làm tiếp việc dở, không chụp được git hoặc quá 400 file bẩn, repo con chụp lỗi hoặc quá 12 repo con) | Bắt review, mặc định mức `thuong` |
 | Nhẹ | Tổng cộng dồn không quá `reviewNheMaxDong` dòng (mặc định 10), tối đa 2 file | Không bắt review; chạy build / test liên quan rồi báo xong |
 
 - Rủi ro cộng dồn qua nhiều lần sửa, mức chỉ tăng; review thành công thì xoá phần sửa có trước lúc review bắt đầu, phần sửa phát sinh trong lúc review vẫn chờ review. Đặt `reviewNheMaxDong` = 0 để luôn review.
 - Đường dẫn so theo từ trong tên thư mục / file: `author`, `important`, `tokens.css`, `design-tokens.ts` không bị coi là nhạy cảm. Tên thư mục làm việc không tính.
 - Kết quả `giao_viec` có `cho_sua` thêm một dòng, ví dụ `Rủi ro: cao (db/migrations/001.sql) → cần review mức kho.`
-- Phiên mở ở thư mục cha chứa nhiều repo con bị git bỏ qua: git không kiểm chứng được file worker sửa trong repo con, nên **luôn review từ mức thường**, kể cả khi chỉ sửa tài liệu. Muốn dùng được mức nhẹ thì mở phiên ngay trong repo con.
+- Phiên mở ở thư mục cha chứa nhiều repo con (0.11.0): plugin chụp thêm từng repo con trực tiếp (thư mục cấp 1 có `.git`), song song, chung hạn 10 giây; thư mục cha không phải repo git vẫn chụp. Vùng nhạy cảm so theo đường dẫn tính từ gốc repo con (tên repo con không tính là nhạy cảm: repo tên `auth-service` không làm mọi file thành mức cao), lý do vẫn ghi tên repo con, ví dụ `Rủi ro: cao (auth-service/db/migrations/001.sql)`. Quá 12 repo con, hoặc một repo con chụp lỗi: phần đó không xác định được, từ mức thường.
 - Làm tiếp một review bị ngắt sau khi đã nạp lại plugin thì không tính là đã review (kết quả có ghi): mở review mới.
 - Chưa bắt được:
   - Worker Edit nhỏ một file rồi chạy script (`gofmt`, `prettier`, `python`…) sửa thêm đúng file đó, mà lệnh không lộ đích ghi: vẫn tính theo số dòng của Edit.
   - Lệnh Bash của subagent (không phải worker CLI) không được tính.
+
+### Tự chạy kiểm tra sau khi worker sửa code (0.11.0)
+
+Việc `giao_viec` loai `lam` + `cho_sua` mà worker xong bình thường và git báo có file code đổi trong repo đã khai thì plugin tự chạy kiểm tra (build, tsc…) khớp các file đổi. Lệnh **chỉ** lấy từ file ở máy người dùng `~/.claude/conductor-checks.json`, không bao giờ từ file trong repo (repo lạ không khiến plugin chạy lệnh):
+
+```json
+{ "repos": [ { "path": "C:/.../phoenix-goods-operation", "checks": [
+  { "name": "go build", "when": "backend/", "ext": [".go"], "cwd": "backend", "run": ["go", "build", "./..."], "timeoutMinutes": 5 },
+  { "name": "tsc", "when": ["web/"], "cwd": "web", "run": ["node", "node_modules/typescript/bin/tsc", "-b"] }
+] } ] }
+```
+
+- `when`: tiền tố đường dẫn trong repo (chuỗi hoặc mảng), bỏ trống = mọi file; `ext`: đuôi file (để `web/` không kích hoạt kiểm tra Go). `run` là argv, không qua shell; `cwd` là thư mục con tính từ gốc repo (tuyệt đối, dạng `C:foo` hoặc có `..` là lỗi cấu hình); `timeoutMinutes` mặc định 5, tối đa 10, và không vượt thời gian còn lại của trần `hardMinutes` (hết trần thì dừng, ghi "hết trần thời gian của việc", không trả worker). Trên Windows `npx` / `npm` là file `.cmd` nên không chạy trực tiếp được: gọi `node` với đường dẫn script như ví dụ.
+- Output của lệnh kiểm tra được đưa vào kết quả `giao_viec` và lời nhắc gửi worker: lệnh kiểm tra không được in bí mật (token, mật khẩu, biến môi trường).
+- Không xác định được file đổi thì chạy mọi kiểm tra của repo mà lời gọi Edit / Write chạm tới. Chỉ đổi tài liệu thì không chạy. Kiểm tra của cùng một repo không chạy chồng nhau.
+- Quá hạn luôn tính là "không chạy được", không phải lỗi code. Lỗi thật thì trả lại đúng worker đó (`--resume`, cùng tài khoản, cùng model) kèm tên kiểm tra, lệnh, mã thoát, khoảng 4000 ký tự cuối output; dặn sửa đúng lỗi, không tắt / nới kiểm tra, lỗi có sẵn thì nói rõ; kết quả giữ tóm tắt gốc của worker ở đầu, nối "Vòng sửa N: …" phía sau. Tối đa 2 vòng; vòng sửa vẫn tính rủi ro, bước, chi phí, quota và trần thời gian chung của việc; vòng sửa treo / lỗi thì xử lý như worker treo / lỗi.
+- Không chạy được lệnh (không tìm thấy, quá hạn, hết trần thời gian của việc): báo "không chạy được … CHƯA KIỂM CHỨNG, báo người dùng" (liệt kê cả kiểm tra chưa kịp chạy), không trả worker; còn dưới 60 giây của trần thì không mở vòng sửa mới. Kiểm tra CHƯA ĐẠT thì nút cây và nhật ký hiện lỗi (state `err`, kết quả có dòng "Kiểm tra: …" rút gọn). Có việc `cho_sua` khác đang chạy ở thư mục lồng với repo (hoặc không rõ thư mục): chỉ báo, kèm "có việc khác đang sửa cùng repo".
+- Kết quả `giao_viec` thêm dòng `Kiểm tra: đạt (go build, tsc)`, `Kiểm tra: CHƯA ĐẠT sau 2 lần sửa: tsc (exit 2)` kèm đuôi output (việc chưa được báo xong), `Kiểm tra: chưa khai cho repo X (~/.claude/conductor-checks.json)`, hoặc câu lỗi khi file cấu hình hỏng (không chặn việc). Trong lúc kiểm tra, cây và dòng trạng thái hiện bước "Kiểm tra", việc vẫn tính là đang chạy.
+- Tắt bằng cấu hình `autoCheck` = false. Việc AFK đi cùng đường này.
 
 ### Mẫu giao việc (0.10.0)
 
